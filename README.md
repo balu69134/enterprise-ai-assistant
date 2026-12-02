@@ -222,4 +222,3 @@ Open `http://127.0.0.1:5173`.
 # Frontend lint & production build
 npm --prefix frontend run lint
 npm --prefix frontend run build
-```

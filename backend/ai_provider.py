@@ -249,9 +249,156 @@ def check_ollama_status(app_settings: AppSettings) -> dict[str, Any]:
         }
 
 
+def _normalize_gemini_model_path(model: str, default_model: str = "models/gemini-2.5-flash") -> str:
+    clean = (model or "").strip() or default_model
+    return clean if clean.startswith("models/") else f"models/{clean}"
+
+
 def _gemini_model_path(app_settings: AppSettings) -> str:
-    model = app_settings.GEMINI_MODEL.strip() or "models/gemini-2.5-flash"
-    return model if model.startswith("models/") else f"models/{model}"
+    return _normalize_gemini_model_path(app_settings.GEMINI_MODEL, "models/gemini-2.5-flash")
+
+
+def _extract_gemini_text(payload: dict[str, Any]) -> str:
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if p.get("text"))
+
+
+class GeminiChatLLM(CustomLLM):
+    """LlamaIndex `CustomLLM` backed by Gemini v1beta REST API over `httpx` (avoids grpc/cygrpc)."""
+
+    api_key: str = ""
+    model: str = "models/gemini-2.5-flash"
+    temperature: float = 0.1
+    context_window: int = 1048576
+    num_output: int = 4096
+    request_timeout: float = 90.0
+
+    @property
+    def metadata(self) -> LLMMetadata:
+        return LLMMetadata(
+            context_window=self.context_window,
+            num_output=self.num_output,
+            is_chat_model=True,
+            model_name=self.model,
+        )
+
+    def complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> CompletionResponse:
+        del formatted, kwargs
+        model_path = _normalize_gemini_model_path(self.model, "models/gemini-2.5-flash")
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
+        resp = httpx.post(
+            url,
+            params={"key": self.api_key},
+            json={
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": self.temperature,
+                    "maxOutputTokens": self.num_output,
+                },
+            },
+            timeout=self.request_timeout,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+        return CompletionResponse(text=_extract_gemini_text(resp.json()).strip())
+
+    def stream_complete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponseGen:
+        del formatted, kwargs
+        model_path = _normalize_gemini_model_path(self.model, "models/gemini-2.5-flash")
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:streamGenerateContent"
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.num_output,
+            },
+        }
+        accumulated = ""
+        with httpx.stream(
+            "POST",
+            url,
+            params={"key": self.api_key, "alt": "sse"},
+            json=payload,
+            timeout=self.request_timeout,
+        ) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="ignore")
+                raise RuntimeError(f"Gemini stream error ({resp.status_code}): {body[:300]}")
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw_json = line[5:].strip()
+                if not raw_json or raw_json == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(raw_json)
+                except json.JSONDecodeError:
+                    continue
+                delta = _extract_gemini_text(chunk)
+                if delta:
+                    accumulated += delta
+                    yield CompletionResponse(text=accumulated, delta=delta)
+
+
+class GeminiEmbedding(BaseEmbedding):
+    """LlamaIndex embedding adapter backed by Gemini v1beta REST API over `httpx`."""
+
+    api_key: str = ""
+    model_name: str = "models/gemini-embedding-001"
+    output_dim: int = 1024
+    embed_batch_size: int = 32
+    request_timeout: float = 90.0
+
+    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        model_path = _normalize_gemini_model_path(
+            self.model_name, "models/gemini-embedding-001"
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:batchEmbedContents"
+        requests_payload = [
+            {
+                "model": model_path,
+                "content": {"parts": [{"text": text}]},
+                "outputDimensionality": self.output_dim,
+            }
+            for text in texts
+        ]
+        resp = httpx.post(
+            url,
+            params={"key": self.api_key},
+            json={"requests": requests_payload},
+            timeout=self.request_timeout,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Gemini embedding error ({resp.status_code}): {resp.text[:300]}")
+        raw_embeddings = resp.json().get("embeddings") or []
+        vectors = [item.get("values") or [] for item in raw_embeddings]
+        if len(vectors) != len(texts):
+            raise RuntimeError(
+                f"Gemini returned {len(vectors)} embeddings for {len(texts)} inputs."
+            )
+        return vectors
+
+    def _get_query_embedding(self, query: str) -> list[float]:
+        return self._embed_batch([query])[0]
+
+    async def _aget_query_embedding(self, query: str) -> list[float]:
+        return self._get_query_embedding(query)
+
+    def _get_text_embedding(self, text: str) -> list[float]:
+        return self._embed_batch([text])[0]
+
+    def _get_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+        all_vecs: list[list[float]] = []
+        for idx in range(0, len(texts), self.embed_batch_size):
+            all_vecs.extend(self._embed_batch(texts[idx : idx + self.embed_batch_size]))
+        return all_vecs
 
 
 def generate_json(

@@ -163,9 +163,9 @@ def configure_llama_index() -> None:
             temperature=settings.OLLAMA_TEMPERATURE,
         )
     else:
-        from llama_index.llms.gemini import Gemini
+        from backend.ai_provider import GeminiChatLLM
 
-        LlamaSettings.llm = Gemini(
+        LlamaSettings.llm = GeminiChatLLM(
             api_key=settings.GOOGLE_API_KEY,
             model=settings.GEMINI_MODEL,
             temperature=settings.GEMINI_TEMPERATURE,
@@ -182,11 +182,12 @@ def configure_llama_index() -> None:
             model_name=settings.OLLAMA_EMBED_MODEL.strip() or "qwen3-embedding:0.6b",
         )
     else:
-        from llama_index.embeddings.gemini import GeminiEmbedding
+        from backend.ai_provider import GeminiEmbedding
 
         LlamaSettings.embed_model = GeminiEmbedding(
             api_key=settings.GOOGLE_API_KEY,
             model_name=settings.GEMINI_EMBEDDING_MODEL,
+            output_dim=int(settings.EMBEDDING_DIM),
         )
 
     LlamaSettings.chunk_size = settings.CHUNK_SIZE
