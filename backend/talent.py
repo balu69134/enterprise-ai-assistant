@@ -2877,3 +2877,195 @@ def export_candidate_scorecard_pdf(
     pdf_bytes = build_candidate_scorecards_pdf(job_dict, [cand_dict])
     slug = sanitize_filename_part(cand_dict.get("name") or candidate_id, "candidate")
     return pdf_bytes, f"{slug}_scorecard.pdf"
+
+
+def get_talent_dashboard(organization_id: str) -> dict[str, Any]:
+    """Return workspace-wide KPIs, per-job funnel summary rows, and cross-job candidate list."""
+    init_db()
+    with get_db() as db:
+        jobs = (
+            db.query(RecruitmentJob)
+            .filter(RecruitmentJob.organization_id == organization_id)
+            .order_by(RecruitmentJob.created_at.desc())
+            .all()
+        )
+        cands = (
+            db.query(CandidateProfile)
+            .filter(CandidateProfile.organization_id == organization_id)
+            .order_by(CandidateProfile.created_at.desc())
+            .all()
+        )
+        evals = (
+            db.query(CandidateEvaluation)
+            .filter(CandidateEvaluation.organization_id == organization_id)
+            .all()
+        )
+        stages = (
+            db.query(CandidateStage)
+            .filter(CandidateStage.organization_id == organization_id)
+            .all()
+        )
+
+        eval_by_cand = {e.candidate_id: e for e in evals}
+        stage_by_cand = {s.candidate_id: s for s in stages}
+        job_by_id = {j.id: j for j in jobs}
+
+        cands_by_job: dict[str, list[CandidateProfile]] = {}
+        for c in cands:
+            cands_by_job.setdefault(c.job_id, []).append(c)
+
+        job_rows: list[dict[str, Any]] = []
+        total_resumes = 0
+        total_shortlisted = 0
+        total_pending = 0
+        total_rejected = 0
+        total_deleted = 0
+        total_sched = 0
+        total_done = 0
+
+        for j in jobs:
+            jcands = cands_by_job.get(j.id, [])
+            active_cands = [
+                c
+                for c in jcands
+                if ((eval_by_cand.get(c.id).hr_status if eval_by_cand.get(c.id) else "pending_approval") != "deleted")
+            ]
+            deleted_count = len(jcands) - len(active_cands)
+            shortlisted_c = 0
+            pending_c = 0
+            rejected_c = 0
+            scores: list[int] = []
+            sched_c = 0
+            done_c = 0
+
+            for c in active_cands:
+                ev = eval_by_cand.get(c.id)
+                st = stage_by_cand.get(c.id)
+                hr_st = ev.hr_status if ev else "pending_approval"
+                if ev:
+                    scores.append(int(ev.overall_score or 0))
+                if hr_st == "shortlisted":
+                    shortlisted_c += 1
+                elif hr_st == "rejected":
+                    rejected_c += 1
+                else:
+                    pending_c += 1
+
+                ist = (st.interview_status if st else "not_scheduled") or "not_scheduled"
+                if ist == "completed":
+                    done_c += 1
+                elif ist in {"invitation_sent", "confirmed", "rescheduled"}:
+                    sched_c += 1
+
+            avg_score = round(sum(scores) / len(scores)) if scores else 0
+            total_resumes += len(active_cands)
+            total_shortlisted += shortlisted_c
+            total_pending += pending_c
+            total_rejected += rejected_c
+            total_deleted += deleted_count
+            total_sched += sched_c
+            total_done += done_c
+
+            job_rows.append(
+                {
+                    "id": j.id,
+                    "title": j.title,
+                    "experience_range": j.experience_range,
+                    "is_active": j.is_active,
+                    "linkedin_post_url": j.linkedin_post_url,
+                    "linkedin_posted_at": j.linkedin_posted_at.isoformat() if j.linkedin_posted_at else None,
+                    "resumes": len(active_cands),
+                    "shortlisted": shortlisted_c,
+                    "pending": pending_c,
+                    "rejected": rejected_c,
+                    "avg_score": avg_score,
+                    "interviews_scheduled": sched_c,
+                    "interviews_done": done_c,
+                    "created_at": j.created_at.isoformat() if j.created_at else None,
+                }
+            )
+
+        serialized_cands: list[dict[str, Any]] = []
+        for c in cands:
+            ev = eval_by_cand.get(c.id)
+            if ev and ev.hr_status == "deleted":
+                continue
+            st = stage_by_cand.get(c.id)
+            item = _serialize_candidate(c, ev, st, [])
+            parent_job = job_by_id.get(c.job_id)
+            item["job_title"] = parent_job.title if parent_job else c.job_id
+            ist = (st.interview_status if st else "not_scheduled") or "not_scheduled"
+            item["interview_display"] = (
+                "Done"
+                if ist == "completed"
+                else "Scheduled"
+                if ist in {"invitation_sent", "confirmed", "rescheduled"}
+                else "Cancelled"
+                if ist == "cancelled"
+                else "Not Yet"
+            )
+            serialized_cands.append(item)
+
+        serialized_cands.sort(
+            key=lambda item: (item["evaluation"] or {}).get("overall_score", -1),
+            reverse=True,
+        )
+
+        active_jobs_count = sum(1 for j in jobs if j.is_active)
+        linkedin_count = sum(1 for j in jobs if j.linkedin_post_url)
+
+        return {
+            "kpis": {
+                "total_jobs": len(jobs),
+                "active_jobs": active_jobs_count,
+                "archived_jobs": len(jobs) - active_jobs_count,
+                "linkedin_posted_jobs": linkedin_count,
+                "total_resumes": total_resumes,
+                "shortlisted": total_shortlisted,
+                "pending": total_pending,
+                "rejected": total_rejected,
+                "deleted": total_deleted,
+                "interviews_scheduled": total_sched,
+                "interviews_done": total_done,
+            },
+            "jobs": job_rows,
+            "candidates": serialized_cands,
+        }
+
+
+def export_talent_dashboard_excel(
+    organization_id: str,
+    status_filter: str = "all",
+    job_id: str | None = None,
+) -> tuple[bytes, str]:
+    """Export cross-job Hiring Dashboard Excel workbook."""
+    from backend.talent_export import build_talent_dashboard_excel
+
+    dash = get_talent_dashboard(organization_id)
+    jobs_rows = dash["jobs"]
+    cands = dash["candidates"]
+    if job_id:
+        jobs_rows = [j for j in jobs_rows if j["id"] == job_id]
+        cands = [c for c in cands if c["job_id"] == job_id]
+
+    norm = (status_filter or "all").strip().lower()
+    if norm == "scheduled":
+        cands = [c for c in cands if c.get("interview_display") == "Scheduled"]
+    elif norm == "done":
+        cands = [c for c in cands if c.get("interview_display") == "Done"]
+    elif norm in {"pending", "pending_approval"}:
+        cands = [
+            c
+            for c in cands
+            if ((c.get("evaluation") or {}).get("hr_status") or "pending_approval")
+            not in {"shortlisted", "rejected", "deleted"}
+        ]
+    elif norm != "all":
+        cands = [
+            c
+            for c in cands
+            if ((c.get("evaluation") or {}).get("hr_status") or "").lower() == norm
+        ]
+
+    xlsx_bytes = build_talent_dashboard_excel(jobs_rows, cands)
+    return xlsx_bytes, "hiring_dashboard_summary.xlsx"

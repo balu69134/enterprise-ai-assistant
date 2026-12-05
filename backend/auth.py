@@ -148,15 +148,28 @@ def _set_session_cookie(response: Response, token: str) -> None:
     )
 
 
-def get_optional_current_user(request: Request) -> dict | None:
-    """Resolve authenticated user from session cookie without auto-provisioning."""
+def _extract_session_token(request: Request, query_token: str | None = None) -> str | None:
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
-    return get_user_by_session(cookie_token)
+    if cookie_token:
+        return cookie_token
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token:
+            return token
+    if query_token:
+        return query_token.strip() or None
+    return None
 
 
-def require_current_user(request: Request) -> dict:
+def get_optional_current_user(request: Request, query_token: str | None = None) -> dict | None:
+    """Resolve authenticated user from session cookie or Bearer header without auto-provisioning."""
+    return get_user_by_session(_extract_session_token(request, query_token=query_token))
+
+
+def require_current_user(request: Request, query_token: str | None = None) -> dict:
     """Require an authenticated user session for protected endpoints."""
-    user = get_optional_current_user(request)
+    user = get_optional_current_user(request, query_token=query_token)
     if not user:
         raise HTTPException(
             status_code=401,
@@ -182,7 +195,7 @@ def get_or_create_current_user(
     return user, new_token
 
 
-def build_auth_payload(user: dict | None) -> dict:
+def build_auth_payload(user: dict | None, session_token: str | None = None) -> dict:
     """Build sanitized user + provider connection status payload."""
     saved = list_oauth_connections(user["id"]) if user else {}
     providers: dict[str, dict] = {}
@@ -198,7 +211,10 @@ def build_auth_payload(user: dict | None) -> dict:
             "last_error": info.get("last_error"),
         }
 
-    return {"authenticated": bool(user), "user": user, "providers": providers}
+    payload: dict = {"authenticated": bool(user), "user": user, "providers": providers}
+    if session_token:
+        payload["session_token"] = session_token
+    return payload
 
 
 class RegisterWorkspacePayload(BaseModel):
@@ -238,7 +254,7 @@ def auth_register(payload: RegisterWorkspacePayload, response: Response) -> dict
 
     token = create_session(user["id"], user["organization_id"])
     _set_session_cookie(response, token)
-    return build_auth_payload(user)
+    return build_auth_payload(user, session_token=token)
 
 
 @router.post("/login")
@@ -249,7 +265,7 @@ def auth_login(payload: LoginWorkspacePayload, response: Response) -> dict:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     token = create_session(user["id"], user["organization_id"])
     _set_session_cookie(response, token)
-    return build_auth_payload(user)
+    return build_auth_payload(user, session_token=token)
 
 
 @router.post("/claim")
@@ -274,14 +290,18 @@ def auth_claim_workspace(
 
 @router.post("/logout")
 def auth_logout(request: Request, response: Response) -> dict:
-    """Revoke current session cookie and sign out."""
-    delete_session(request.cookies.get(SESSION_COOKIE_NAME))
+    """Revoke current session cookie/token and sign out."""
+    delete_session(_extract_session_token(request))
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"status": "signed_out"}
 
 
 @router.get("/oauth/{provider}/start")
-def oauth_start(provider: str, request: Request) -> RedirectResponse:
+def oauth_start(
+    provider: str,
+    request: Request,
+    session_token: str | None = Query(default=None),
+) -> RedirectResponse:
     """Redirect to provider's OAuth 2.0 consent screen with state + PKCE."""
     if provider not in SUPPORTED_PROVIDERS:
         raise HTTPException(status_code=404, detail=f"Unsupported provider: {provider}")
@@ -293,7 +313,7 @@ def oauth_start(provider: str, request: Request) -> RedirectResponse:
             detail=f"{OAUTH_SPECS[provider]['label']} OAuth credentials are not configured in .env.",
         )
 
-    user = require_current_user(request)
+    user = require_current_user(request, query_token=session_token)
     new_token = None
     spec = OAUTH_SPECS[provider]
     verifier: str | None = None

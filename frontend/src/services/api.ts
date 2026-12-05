@@ -1,12 +1,49 @@
 import axios from 'axios'
 
+const DEFAULT_API_BASE_URL =
+  typeof window !== 'undefined' && window.location.hostname
+    ? `http://${window.location.hostname}:8000`
+    : 'http://127.0.0.1:8000'
+
 export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
+  import.meta.env.VITE_API_BASE_URL ?? DEFAULT_API_BASE_URL
+
+const SESSION_TOKEN_STORAGE_KEY = 'ea_session_token'
+
+function getStoredSessionToken(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function setStoredSessionToken(token?: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (token) {
+      window.sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token)
+    } else {
+      window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors in restricted browser contexts.
+  }
+}
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: 120000,
   withCredentials: true,
+})
+
+apiClient.interceptors.request.use((config) => {
+  const token = getStoredSessionToken()
+  if (token) {
+    config.headers.set('Authorization', `Bearer ${token}`)
+  }
+  return config
 })
 
 export type OAuthProviderId =
@@ -42,6 +79,7 @@ export interface WorkspaceUser {
 
 export interface AuthStatusResponse {
   authenticated?: boolean
+  session_token?: string
   user: WorkspaceUser | null
   providers: Record<OAuthProviderId, OAuthProviderStatus>
 }
@@ -174,6 +212,7 @@ export async function registerWorkspace(payload: {
   workspace_name?: string
 }): Promise<AuthStatusResponse> {
   const { data } = await apiClient.post<AuthStatusResponse>('/auth/register', payload)
+  if (data.session_token) setStoredSessionToken(data.session_token)
   return data
 }
 
@@ -182,6 +221,7 @@ export async function loginWorkspace(payload: {
   password: string
 }): Promise<AuthStatusResponse> {
   const { data } = await apiClient.post<AuthStatusResponse>('/auth/login', payload)
+  if (data.session_token) setStoredSessionToken(data.session_token)
   return data
 }
 
@@ -196,7 +236,11 @@ export async function claimWorkspace(payload: {
 }
 
 export async function logoutWorkspace(): Promise<void> {
-  await apiClient.post('/auth/logout')
+  try {
+    await apiClient.post('/auth/logout')
+  } finally {
+    setStoredSessionToken(null)
+  }
 }
 
 export async function getHealth(): Promise<HealthStatus> {
@@ -227,7 +271,9 @@ export async function getAuthStatus(): Promise<AuthStatusResponse> {
 }
 
 export function getOAuthStartUrl(provider: OAuthProviderId): string {
-  return `${API_BASE_URL}/auth/oauth/${provider}/start`
+  const token = getStoredSessionToken()
+  const base = `${API_BASE_URL}/auth/oauth/${provider}/start`
+  return token ? `${base}?session_token=${encodeURIComponent(token)}` : base
 }
 
 export async function disconnectProvider(
@@ -353,9 +399,13 @@ export async function streamQueryAssistant({
   if (sourceType) payload.source_type = sourceType
   if (mentions.length > 0) payload.mentions = mentions
 
+  const token = getStoredSessionToken()
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+
   const resp = await fetch(`${API_BASE_URL}/query/stream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     credentials: 'include',
     body: JSON.stringify(payload),
     signal,
@@ -1013,5 +1063,65 @@ export async function downloadCandidateScorecardPdf(
   await triggerBlobDownload(
     `/talent/candidates/${candidateId}/export/pdf`,
     'candidate_scorecard.pdf',
+  )
+}
+
+export interface TalentDashboardKPIs {
+  total_jobs: number
+  active_jobs: number
+  archived_jobs: number
+  linkedin_posted_jobs: number
+  total_resumes: number
+  shortlisted: number
+  pending: number
+  rejected: number
+  deleted: number
+  interviews_scheduled: number
+  interviews_done: number
+}
+
+export interface TalentDashboardJobRow {
+  id: string
+  title: string
+  experience_range: string
+  is_active: boolean
+  linkedin_post_url?: string | null
+  linkedin_posted_at?: string | null
+  resumes: number
+  shortlisted: number
+  pending: number
+  rejected: number
+  avg_score: number
+  interviews_scheduled: number
+  interviews_done: number
+  created_at: string | null
+}
+
+export interface TalentDashboardCandidate extends CandidateProfile {
+  job_title: string
+  interview_display: string
+}
+
+export interface TalentDashboardResponse {
+  kpis: TalentDashboardKPIs
+  jobs: TalentDashboardJobRow[]
+  candidates: TalentDashboardCandidate[]
+}
+
+export async function getTalentDashboard(): Promise<TalentDashboardResponse> {
+  const { data } = await apiClient.get<TalentDashboardResponse>('/talent/dashboard')
+  return data
+}
+
+export async function downloadTalentDashboardExcel(
+  statusFilter = 'all',
+  jobId?: string,
+): Promise<void> {
+  const params: Record<string, string> = { status_filter: statusFilter }
+  if (jobId) params.job_id = jobId
+  await triggerBlobDownload(
+    '/talent/dashboard/export/excel',
+    'hiring_dashboard_summary.xlsx',
+    params,
   )
 }

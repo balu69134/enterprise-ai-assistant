@@ -64,6 +64,8 @@ from backend.talent import (
     export_candidate_scorecard_pdf,
     export_job_candidates_excel,
     export_job_scorecards_pdf,
+    export_talent_dashboard_excel,
+    get_talent_dashboard,
     ingest_resume_upload_for_job,
     list_candidates_for_job,
     list_jobs,
@@ -542,6 +544,35 @@ def retrieve_chunks(
 
 
 _run_talent_op = run_talent_op
+
+
+@app.get("/talent/dashboard")
+def talent_dashboard_summary(request: Request) -> dict:
+    """Return workspace-wide Hiring Dashboard KPIs, every-job counts, and candidate list."""
+    user = require_current_user(request)
+    return _run_talent_op(lambda: get_talent_dashboard(user["organization_id"]))
+
+
+@app.get("/talent/dashboard/export/excel")
+def talent_dashboard_export_excel(
+    request: Request,
+    status_filter: str = Query(default="all"),
+    job_id: str | None = Query(default=None),
+) -> Response:
+    """Download cross-job Hiring Dashboard workbook (.xlsx)."""
+    user = require_current_user(request)
+    xlsx_bytes, filename = _run_talent_op(
+        lambda: export_talent_dashboard_excel(
+            organization_id=user["organization_id"],
+            status_filter=status_filter,
+            job_id=job_id,
+        )
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/talent/jobs")

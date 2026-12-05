@@ -248,6 +248,135 @@ def build_job_candidates_excel(
     return buf.getvalue()
 
 
+def build_talent_dashboard_excel(
+    jobs_summary: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+) -> bytes:
+    """Build cross-job Hiring Dashboard Excel workbook (`Jobs Summary`, `All Candidates`)."""
+    wb = Workbook()
+    header_fill = PatternFill(start_color="1C1917", end_color="1C1917", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    sub_fill = PatternFill(start_color="F5F5F4", end_color="F5F5F4", fill_type="solid")
+    body_font = Font(name="Calibri", size=10, color="1C1917")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="1C1917")
+    wrap_top = Alignment(vertical="top", wrap_text=True)
+
+    # Sheet 1: Jobs Summary
+    ws_jobs = wb.active
+    ws_jobs.title = "Jobs Summary"
+    ws_jobs.freeze_panes = "A2"
+    job_headers = [
+        "Job Title",
+        "Status",
+        "Experience",
+        "LinkedIn Post",
+        "LinkedIn URL",
+        "Resumes",
+        "Shortlisted",
+        "Pending / Review",
+        "Rejected",
+        "Avg Score",
+        "Interviews Scheduled",
+        "Interviews Done",
+    ]
+    ws_jobs.append(job_headers)
+    for col_idx in range(1, len(job_headers) + 1):
+        cell = ws_jobs.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    ws_jobs.row_dimensions[1].height = 24
+
+    for j in jobs_summary:
+        ws_jobs.append([
+            j.get("title") or "",
+            "Active" if j.get("is_active", True) else "Archived",
+            j.get("experience_range") or "",
+            "Posted" if j.get("linkedin_post_url") else "Not Posted",
+            j.get("linkedin_post_url") or "",
+            j.get("resumes", 0),
+            j.get("shortlisted", 0),
+            j.get("pending", 0),
+            j.get("rejected", 0),
+            j.get("avg_score", 0),
+            j.get("interviews_scheduled", 0),
+            j.get("interviews_done", 0),
+        ])
+        r_idx = ws_jobs.max_row
+        for c_idx in range(1, len(job_headers) + 1):
+            cell = ws_jobs.cell(row=r_idx, column=c_idx)
+            cell.font = bold_font if c_idx == 1 else body_font
+            cell.alignment = wrap_top
+            if r_idx % 2 == 1:
+                cell.fill = sub_fill
+
+    for idx, w in enumerate([28, 12, 16, 14, 34, 11, 12, 16, 11, 11, 19, 16], start=1):
+        ws_jobs.column_dimensions[get_column_letter(idx)].width = w
+
+    # Sheet 2: All Candidates across jobs
+    ws_all = wb.create_sheet("All Candidates")
+    ws_all.freeze_panes = "A2"
+    all_headers = [
+        "Job Title",
+        "Candidate Name",
+        "Email",
+        "Phone",
+        "Source",
+        "Experience (Years)",
+        "Overall Score",
+        "AI Recommendation",
+        "HR Status",
+        "Matched Required Skills",
+        "Missing Required Skills",
+        "Interview Status",
+        "Scheduled Start",
+        "HR Notes",
+        "AI Summary",
+    ]
+    ws_all.append(all_headers)
+    for col_idx in range(1, len(all_headers) + 1):
+        cell = ws_all.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    ws_all.row_dimensions[1].height = 24
+
+    for cand in candidates:
+        ev = cand.get("evaluation") or {}
+        stage = cand.get("stage") or {}
+        ws_all.append([
+            cand.get("job_title") or "",
+            cand.get("name") or "Unknown Candidate",
+            cand.get("email") or "",
+            cand.get("phone") or "",
+            str(cand.get("source_type") or "").upper(),
+            cand.get("experience_years") if cand.get("experience_years") is not None else "",
+            ev.get("overall_score") if ev else "",
+            str(ev.get("ai_recommendation") or "pending").replace("_", " ").title(),
+            str(ev.get("hr_status") or "pending_approval").replace("_", " ").title(),
+            _join_list(ev.get("matched_required_skills")),
+            _join_list(ev.get("missing_required_skills")),
+            _format_interview_status(stage.get("interview_status")),
+            stage.get("scheduled_start") or "",
+            ev.get("hr_notes") or "",
+            ev.get("summary") or "",
+        ])
+        r_idx = ws_all.max_row
+        for c_idx in range(1, len(all_headers) + 1):
+            cell = ws_all.cell(row=r_idx, column=c_idx)
+            cell.font = bold_font if c_idx in (1, 2, 7) else body_font
+            cell.alignment = wrap_top
+            if r_idx % 2 == 1:
+                cell.fill = sub_fill
+
+    for idx, w in enumerate([26, 24, 26, 16, 10, 14, 13, 18, 18, 28, 26, 16, 22, 28, 42], start=1):
+        ws_all.column_dimensions[get_column_letter(idx)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python PDF 1.4 Generator (1-Page Candidate Scorecard Dossiers)
 # ---------------------------------------------------------------------------

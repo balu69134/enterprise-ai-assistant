@@ -7,6 +7,7 @@ import { Sidebar } from './components/Sidebar'
 import type { ActivePage } from './components/Sidebar'
 import { Dashboard } from './pages/Dashboard'
 import { Documents } from './pages/Documents'
+import { HiringDashboard } from './pages/HiringDashboard'
 import { TalentPipeline } from './pages/TalentPipeline'
 import {
   claimWorkspace,
@@ -62,6 +63,9 @@ interface AppRoute {
 }
 
 function parseLocationRoute(pathname: string): AppRoute {
+  if (pathname === '/hiring' || pathname === '/hiring/') {
+    return { page: 'hiring_dashboard', jobId: null, candidateId: null, focus: null }
+  }
   if (pathname === '/jobs' || pathname === '/jobs/') {
     return { page: 'talent', jobId: null, candidateId: null, focus: null }
   }
@@ -204,6 +208,10 @@ export function App() {
   }
 
   const handleNavigate = (page: ActivePage) => {
+    if (page === 'hiring_dashboard') {
+      navigatePath('/hiring')
+      return
+    }
     if (page === 'talent') {
       navigatePath('/jobs')
       return
@@ -385,6 +393,18 @@ export function App() {
               oauthNotice={oauthNotice}
               onDismissOauthNotice={() => setOauthNotice(null)}
               onRefresh={refreshData}
+            />
+          ) : activePage === 'hiring_dashboard' ? (
+            <HiringDashboard
+              user={authStatus.user}
+              onOpenJob={(jobId, candId) =>
+                navigatePath(
+                  candId
+                    ? `/jobs/${encodeURIComponent(jobId)}/candidates/${encodeURIComponent(candId)}`
+                    : `/jobs/${encodeURIComponent(jobId)}`,
+                )
+              }
+              onCreateNewJob={() => navigatePath('/jobs')}
             />
           ) : activePage === 'talent' ? (
             <TalentPipeline

@@ -1,7 +1,7 @@
-import { Briefcase, Cpu, Loader2, LogOut, MessageSquare, Plus, Shield, Sparkles } from 'lucide-react'
+import { BarChart3, Briefcase, Cpu, Loader2, LogOut, MessageSquare, Plus, Shield, Sparkles } from 'lucide-react'
 import type { AiProviderId, HealthStatus, WorkspaceUser } from '../services/api'
 
-export type ActivePage = 'dashboard' | 'talent' | 'documents'
+export type ActivePage = 'dashboard' | 'hiring_dashboard' | 'talent' | 'documents'
 
 interface SidebarProps {
   activePage: ActivePage
@@ -29,6 +29,7 @@ export function Sidebar({
   onSwitchAiProvider,
 }: SidebarProps) {
   const isAssistantActive = activePage === 'dashboard'
+  const isHiringDashboardActive = activePage === 'hiring_dashboard'
   const isTalentActive = activePage === 'talent'
   const activeProvider: AiProviderId =
     health?.ai_provider === 'gemini' ? 'gemini' : 'ollama'
@@ -68,6 +69,19 @@ export function Sidebar({
           >
             <MessageSquare className="h-4 w-4 text-stone-500" />
             <span>AI Assistant</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('hiring_dashboard')}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition ${
+              isHiringDashboardActive
+                ? 'bg-stone-200/75 text-stone-900'
+                : 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900'
+            }`}
+          >
+            <BarChart3 className="h-4 w-4 text-stone-500" />
+            <span>Hiring Dashboard</span>
           </button>
 
           <button
