@@ -15,6 +15,7 @@ from backend.connectors.github import GitHubConnector
 from backend.connectors.gmail import GmailConnector
 from backend.connectors.google_calendar import GoogleCalendarConnector
 from backend.connectors.google_drive import GoogleDriveConnector
+from backend.connectors.linkedin import LinkedInConnector
 from backend.connectors.notion import NotionConnector
 from backend.connectors.outlook import OutlookConnector
 from backend.connectors.slack import SlackConnector
@@ -27,6 +28,7 @@ CONNECTOR_REGISTRY: dict[str, type[BaseConnector]] = {
     "github": GitHubConnector,
     "notion": NotionConnector,
     "google_drive": GoogleDriveConnector,
+    "linkedin": LinkedInConnector,
 }
 
 

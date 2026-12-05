@@ -33,6 +33,7 @@ from backend.ai_provider import (
 from backend.config import settings
 from backend.connectors.gmail.auth import build_google_credentials
 from backend.connectors.gmail.client import _collect_attachment_parts
+from backend.connectors.linkedin import publish_linkedin_member_post
 from backend.connectors.outlook.auth import get_valid_outlook_token
 from backend.connectors.outlook.client import fetch_outlook_messages
 from backend.database import (
@@ -42,6 +43,7 @@ from backend.database import (
     CandidateStage,
     DocumentRecord,
     RecruitmentJob,
+    find_oauth_connection_for_org,
     get_db,
     get_oauth_connection,
     init_db,
@@ -89,6 +91,12 @@ class RecruitmentJobPayload(BaseModel):
     weights: RubricWeights = Field(default_factory=RubricWeights)
     shortlist_threshold: int = Field(default=75, ge=1, le=100)
     review_threshold: int = Field(default=50, ge=0, le=99)
+    post_to_linkedin: bool = False
+    linkedin_post_text: str | None = None
+
+
+class LinkedInPostPayload(BaseModel):
+    text: str | None = None
 
 
 class HRApprovalPayload(BaseModel):
@@ -191,6 +199,10 @@ def _serialize_job(job: RecruitmentJob) -> dict[str, Any]:
         "weights": job.weights_json or {},
         "shortlist_threshold": job.shortlist_threshold,
         "review_threshold": job.review_threshold,
+        "linkedin_post_urn": job.linkedin_post_urn,
+        "linkedin_post_url": job.linkedin_post_url,
+        "linkedin_post_text": job.linkedin_post_text,
+        "linkedin_posted_at": job.linkedin_posted_at.isoformat() if job.linkedin_posted_at else None,
         "is_active": job.is_active,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "updated_at": job.updated_at.isoformat() if job.updated_at else None,
@@ -356,6 +368,153 @@ def create_job(
     )
     with get_db() as db:
         db.add(job)
+        db.flush()
+        created = _serialize_job(job)
+
+    if payload.post_to_linkedin:
+        try:
+            created = publish_job_to_linkedin(
+                organization_id=organization_id,
+                user_id=user_id,
+                job_id=created["id"],
+                custom_text=payload.linkedin_post_text,
+            )
+            created["linkedin_posted"] = True
+            created["linkedin_error"] = None
+        except Exception as exc:
+            created["linkedin_posted"] = False
+            created["linkedin_error"] = str(exc)
+    return created
+
+
+def build_default_linkedin_post_text(
+    title: str,
+    description: str = "",
+    required_skills: list[str] | None = None,
+    optional_skills: list[str] | None = None,
+    experience_range: str = "1-3 years",
+    education_requirement: str = "",
+) -> str:
+    """Create a clean structured LinkedIn hiring post fallback template."""
+    req = _clean_skill_list(required_skills or [])
+    opt = _clean_skill_list(optional_skills or [])
+    lines = [
+        f"We're hiring: {title.strip()}",
+        "",
+    ]
+    if description.strip():
+        lines.append(description.strip()[:600])
+        lines.append("")
+    lines.append(f"Experience: {experience_range.strip() or '1-3 years'}")
+    if education_requirement.strip():
+        lines.append(f"Education: {education_requirement.strip()}")
+    if req:
+        lines.append(f"Key Skills: {', '.join(req)}")
+    if opt:
+        lines.append(f"Nice to Have: {', '.join(opt)}")
+    lines.extend(
+        [
+            "",
+            "Interested or know someone great? Comment below or send your resume directly!",
+            "#Hiring #TechJobs #Careers #Recruitment",
+        ]
+    )
+    return "\n".join(lines).strip()
+
+
+def draft_linkedin_job_post(
+    payload: RecruitmentJobPayload,
+    use_ai: bool = True,
+) -> dict[str, str]:
+    """Generate a ready-to-publish LinkedIn hiring announcement from a job description."""
+    fallback = build_default_linkedin_post_text(
+        title=payload.title,
+        description=payload.description,
+        required_skills=payload.required_skills,
+        optional_skills=payload.optional_skills,
+        experience_range=payload.experience_range,
+        education_requirement=payload.education_requirement,
+    )
+    if not use_ai or not is_ai_configured(settings):
+        return {"text": fallback, "source": "template"}
+
+    prompt = (
+        "Write an engaging, concise LinkedIn hiring post for the job opening below.\n"
+        "Include role title, short summary, experience, top required skills, nice-to-have skills, "
+        "a clear call-to-action to apply, and 4 relevant hashtags. Plain text only (no markdown fences), max 1500 characters.\n\n"
+        f"Role: {payload.title}\n"
+        f"Experience: {payload.experience_range} ({payload.min_experience_years}+ yrs)\n"
+        f"Education: {payload.education_requirement}\n"
+        f"Required Skills: {', '.join(_clean_skill_list(payload.required_skills))}\n"
+        f"Optional Skills: {', '.join(_clean_skill_list(payload.optional_skills)) or 'None'}\n"
+        f"Description: {payload.description}\n"
+    )
+    try:
+        generated = _call_ai_text(
+            "You write crisp, authentic LinkedIn recruiting announcements for engineering and enterprise teams.",
+            prompt,
+        ).strip()
+        if generated:
+            return {"text": generated[:2800], "source": settings.active_ai_provider}
+    except Exception:
+        pass
+    return {"text": fallback, "source": "template"}
+
+
+def publish_job_to_linkedin(
+    organization_id: str,
+    user_id: str | None,
+    job_id: str,
+    custom_text: str | None = None,
+) -> dict[str, Any]:
+    """Publish a job announcement to the connected LinkedIn account and persist URN/URL."""
+    init_db()
+    conn = get_oauth_connection(user_id, "linkedin") if user_id else None
+    if not conn:
+        conn = find_oauth_connection_for_org(organization_id, "linkedin")
+    if not conn or not conn.get("access_token"):
+        raise ValueError(
+            "LinkedIn is not connected. Open Connected Apps and connect LinkedIn first."
+        )
+
+    with get_db() as db:
+        job = (
+            db.query(RecruitmentJob)
+            .filter(
+                RecruitmentJob.id == job_id,
+                RecruitmentJob.organization_id == organization_id,
+            )
+            .one_or_none()
+        )
+        if not job:
+            raise LookupError("Job not found.")
+        post_text = (custom_text or "").strip() or build_default_linkedin_post_text(
+            title=job.title,
+            description=job.description,
+            required_skills=job.required_skills or [],
+            optional_skills=job.optional_skills or [],
+            experience_range=job.experience_range,
+            education_requirement=job.education_requirement,
+        )
+
+    published = publish_linkedin_member_post(conn["access_token"], post_text)
+
+    with get_db() as db:
+        job = (
+            db.query(RecruitmentJob)
+            .filter(
+                RecruitmentJob.id == job_id,
+                RecruitmentJob.organization_id == organization_id,
+            )
+            .one_or_none()
+        )
+        if not job:
+            raise LookupError("Job not found.")
+        job.linkedin_post_urn = published["post_urn"]
+        job.linkedin_post_url = published["post_url"]
+        job.linkedin_post_text = post_text
+        job.linkedin_posted_at = utc_now()
+        job.updated_at = utc_now()
         db.flush()
         return _serialize_job(job)
 

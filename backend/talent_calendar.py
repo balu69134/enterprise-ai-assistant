@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query, Request, Response
 
-from backend.auth import get_or_create_current_user
+from backend.auth import require_current_user
 from backend.talent import (
     AvailabilityCheckPayload,
     ScheduleInterviewPayload,
@@ -27,7 +27,7 @@ def calendar_events(
     max_results: int = Query(default=15, ge=1, le=50),
 ) -> dict:
     """List upcoming Google Calendar events so HR can inspect free slots before booking."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return run_talent_op(
         lambda: list_google_calendar_events(
             user_id=user["id"],
@@ -50,7 +50,7 @@ def candidate_booking_link(
     notes: str | None = Query(default=None),
 ) -> dict:
     """Return a pre-filled Google Calendar compose URL and saved event link for a candidate."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     interviewers = [e.strip() for e in interviewer_emails.split(",") if e.strip()]
     return run_talent_op(
         lambda: get_candidate_calendar_booking_info(
@@ -73,7 +73,7 @@ def calendar_check_availability(
     response: Response,
 ) -> dict:
     """Check interviewer Google Calendar Free/Busy availability."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return run_talent_op(
         lambda: check_candidate_availability(
             organization_id=user["organization_id"],
@@ -93,7 +93,7 @@ def calendar_book_interview(
     response: Response,
 ) -> dict:
     """Create Google Calendar + Google Meet event and send candidate invite via Gmail."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return run_talent_op(
         lambda: schedule_candidate_interview(
             organization_id=user["organization_id"],

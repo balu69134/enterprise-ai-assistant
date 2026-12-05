@@ -47,6 +47,7 @@ class AppSettings(BaseSettings):
 
     FRONTEND_URL: str = "http://127.0.0.1:5173"
     BACKEND_URL: str = "http://localhost:8000"
+    CORS_ORIGINS: str = ""
     TOKEN_ENCRYPTION_KEY: str = ""
     DEFAULT_ORG_ID: str = "org_default"
     DEFAULT_ORG_NAME: str = "Default Organization"
@@ -64,6 +65,8 @@ class AppSettings(BaseSettings):
     MICROSOFT_CLIENT_ID: str = ""
     MICROSOFT_CLIENT_SECRET: str = ""
     MICROSOFT_TENANT_ID: str = "common"
+    LINKEDIN_CLIENT_ID: str = ""
+    LINKEDIN_CLIENT_SECRET: str = ""
     CONNECTOR_SYNC_LIMIT: int = 50
 
     model_config = SettingsConfigDict(
@@ -89,6 +92,26 @@ class AppSettings(BaseSettings):
         if self.active_ai_provider == "ollama":
             return self.OLLAMA_EMBED_MODEL.strip() or "qwen3-embedding:0.6b"
         return self.GEMINI_EMBEDDING_MODEL.strip() or "models/gemini-embedding-001"
+
+    @property
+    def allowed_cors_origins(self) -> list[str]:
+        origins: list[str] = []
+        for raw in [self.FRONTEND_URL, *self.CORS_ORIGINS.split(",")]:
+            val = raw.strip().rstrip("/")
+            if val and val not in origins:
+                origins.append(val)
+        return origins
+
+    def org_documents_dir(self, organization_id: str | None = None) -> Path:
+        """Return isolated local documents directory for the given organization."""
+        org_id = (organization_id or self.DEFAULT_ORG_ID).strip() or self.DEFAULT_ORG_ID
+        if org_id == self.DEFAULT_ORG_ID:
+            target = self.DOCUMENTS_DIR
+        else:
+            safe_org = "".join(ch for ch in org_id if ch.isalnum() or ch in ("_", "-")) or "org"
+            target = self.DOCUMENTS_DIR.parent / "workspaces" / safe_org / "documents"
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
     @property
     def effective_keyword_weight(self) -> float:
@@ -129,6 +152,7 @@ class AppSettings(BaseSettings):
             "slack": (self.SLACK_CLIENT_ID, self.SLACK_CLIENT_SECRET),
             "github": (self.GITHUB_CLIENT_ID, self.GITHUB_CLIENT_SECRET),
             "notion": (self.NOTION_CLIENT_ID, self.NOTION_CLIENT_SECRET),
+            "linkedin": (self.LINKEDIN_CLIENT_ID, self.LINKEDIN_CLIENT_SECRET),
         }
         client_id, client_secret = pairs.get(provider, ("", ""))
         return client_id.strip(), client_secret.strip()

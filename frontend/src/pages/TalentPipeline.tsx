@@ -11,6 +11,7 @@ import {
   Clock,
   Download,
   Edit3,
+  ExternalLink,
   FileSpreadsheet,
   FileText,
   Loader2,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Share2,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -47,9 +49,11 @@ import {
   downloadCandidateScorecardPdf,
   downloadTalentJobExcel,
   downloadTalentJobPdf,
+  draftJobLinkedInPost,
   extractApiError,
   getJobCandidates,
   listTalentJobs,
+  publishJobToLinkedIn,
   reevaluateTalentJob,
   restoreTalentCandidate,
   submitCandidateDecision,
@@ -85,6 +89,8 @@ interface JobFormState {
   eduWeight: number
   shortlistThreshold: number
   reviewThreshold: number
+  postToLinkedIn: boolean
+  linkedinPostText: string
 }
 
 interface TalentChatMsg {
@@ -115,6 +121,8 @@ function defaultFormState(): JobFormState {
     eduWeight: 15,
     shortlistThreshold: 75,
     reviewThreshold: 50,
+    postToLinkedIn: false,
+    linkedinPostText: '',
   }
 }
 
@@ -134,6 +142,8 @@ function jobToFormState(job: RecruitmentJob): JobFormState {
     eduWeight: job.weights.education ?? 15,
     shortlistThreshold: job.shortlist_threshold,
     reviewThreshold: job.review_threshold,
+    postToLinkedIn: false,
+    linkedinPostText: job.linkedin_post_text ?? '',
   }
 }
 
@@ -212,6 +222,8 @@ export function TalentPipeline({
 
   const [loading, setLoading] = useState(true)
   const [savingJob, setSavingJob] = useState(false)
+  const [draftingLinkedIn, setDraftingLinkedIn] = useState(false)
+  const [publishingLinkedInJobId, setPublishingLinkedInJobId] = useState<string | null>(null)
   const [syncingProvider, setSyncingProvider] = useState<'gmail' | 'outlook' | null>(null)
   const [scanWindow, setScanWindow] = useState<MailScanWindow>('7d')
   const [customStartDate, setCustomStartDate] = useState('')
@@ -238,6 +250,7 @@ export function TalentPipeline({
   const activeJobId = routeJobId ?? ''
   const gmailStatus = authStatus?.providers.gmail
   const outlookStatus = authStatus?.providers.outlook
+  const linkedinStatus = authStatus?.providers.linkedin
   const weightSum =
     form.techWeight + form.expWeight + form.projWeight + form.eduWeight
 
@@ -415,6 +428,8 @@ export function TalentPipeline({
       },
       shortlist_threshold: form.shortlistThreshold,
       review_threshold: form.reviewThreshold,
+      post_to_linkedin: !editingJobId && form.postToLinkedIn,
+      linkedin_post_text: form.linkedinPostText.trim() || undefined,
     }
     setSavingJob(true)
     setBanner(null)
@@ -432,16 +447,89 @@ export function TalentPipeline({
       } else {
         await loadJobDetails(saved.id)
       }
-      setBanner({
-        type: 'success',
-        text: isEdit
-          ? `Updated "${saved.title}". Click "Re-evaluate" if you changed required skills or weights.`
-          : `Created independent job "${saved.title}" (${saved.id}). Scan Gmail/Outlook or upload resumes next.`,
-      })
+      if (!isEdit && saved.linkedin_posted) {
+        setBanner({
+          type: 'success',
+          text: `Created "${saved.title}" and published hiring post to LinkedIn.`,
+        })
+      } else if (!isEdit && saved.linkedin_error) {
+        setBanner({
+          type: 'error',
+          text: `Created "${saved.title}", but LinkedIn post failed: ${saved.linkedin_error}`,
+        })
+      } else {
+        setBanner({
+          type: 'success',
+          text: isEdit
+            ? `Updated "${saved.title}". Click "Re-evaluate" if you changed required skills or weights.`
+            : `Created independent job "${saved.title}" (${saved.id}). Scan Gmail/Outlook or upload resumes next.`,
+        })
+      }
     } catch (err) {
       setBanner({ type: 'error', text: extractApiError(err) })
     } finally {
       setSavingJob(false)
+    }
+  }
+
+  const handleDraftLinkedInPost = async () => {
+    if (draftingLinkedIn) return
+    if (!form.title.trim()) {
+      setBanner({ type: 'error', text: 'Enter a Job Title before drafting the LinkedIn post.' })
+      return
+    }
+    setDraftingLinkedIn(true)
+    setBanner(null)
+    try {
+      const reqSkills = splitSkills(form.requiredSkillsText)
+      const res = await draftJobLinkedInPost({
+        title: form.title.trim(),
+        description: form.description.trim(),
+        required_skills: reqSkills.length > 0 ? reqSkills : ['Engineering'],
+        optional_skills: splitSkills(form.optionalSkillsText),
+        experience_range: form.experienceRange.trim() || '1-3 years',
+        min_experience_years: Number(form.minExperienceYears) || 0,
+        education_requirement: form.educationRequirement.trim() || 'B.Tech or equivalent',
+        email_filter_query: form.emailFilterQuery.trim(),
+        weights: {
+          technical_skills: form.techWeight,
+          experience: form.expWeight,
+          projects: form.projWeight,
+          education: form.eduWeight,
+        },
+        shortlist_threshold: form.shortlistThreshold,
+        review_threshold: form.reviewThreshold,
+      })
+      setForm((prev) => ({ ...prev, postToLinkedIn: true, linkedinPostText: res.text }))
+    } catch (err) {
+      setBanner({ type: 'error', text: extractApiError(err) })
+    } finally {
+      setDraftingLinkedIn(false)
+    }
+  }
+
+  const handlePublishJobLinkedIn = async (jobId: string, customText?: string) => {
+    if (publishingLinkedInJobId) return
+    if (!linkedinStatus?.connected) {
+      onOpenIntegrations()
+      return
+    }
+    setPublishingLinkedInJobId(jobId)
+    setBanner(null)
+    try {
+      const updated = await publishJobToLinkedIn(jobId, customText)
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? { ...j, ...updated } : j)))
+      if (activeJob?.id === updated.id) {
+        setActiveJob(updated)
+      }
+      setBanner({
+        type: 'success',
+        text: `Published "${updated.title}" hiring post to LinkedIn.`,
+      })
+    } catch (err) {
+      setBanner({ type: 'error', text: extractApiError(err) })
+    } finally {
+      setPublishingLinkedInJobId(null)
     }
   }
 
@@ -1024,6 +1112,64 @@ export function TalentPipeline({
               </div>
             </div>
 
+            {!editingJobId && (
+              <div className="mt-4 rounded-xl border border-stone-200 bg-white p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-stone-800">
+                    <input
+                      type="checkbox"
+                      checked={form.postToLinkedIn}
+                      onChange={(e) =>
+                        setForm({ ...form, postToLinkedIn: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 rounded border-stone-300 text-[#0A66C2]"
+                    />
+                    <Share2 className="h-3.5 w-3.5 text-[#0A66C2]" />
+                    Also publish hiring post to LinkedIn when saving
+                  </label>
+
+                  <div className="flex items-center gap-2">
+                    {!linkedinStatus?.connected && (
+                      <button
+                        type="button"
+                        onClick={onOpenIntegrations}
+                        className="rounded-md border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-[#0A66C2] transition hover:bg-sky-100"
+                      >
+                        Connect LinkedIn
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDraftLinkedInPost()}
+                      disabled={draftingLinkedIn}
+                      className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-[#FAF9F7] px-2.5 py-1 text-[11px] font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
+                    >
+                      {draftingLinkedIn ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-[#0A66C2]" />
+                      )}
+                      AI Draft Post
+                    </button>
+                  </div>
+                </div>
+
+                {(form.postToLinkedIn || form.linkedinPostText) && (
+                  <div className="mt-2.5">
+                    <textarea
+                      rows={4}
+                      value={form.linkedinPostText}
+                      onChange={(e) =>
+                        setForm({ ...form, linkedinPostText: e.target.value })
+                      }
+                      placeholder="Optional custom LinkedIn hiring post text (leave blank to auto-format from job description)..."
+                      className="w-full rounded-lg border border-stone-200 bg-[#FAF9F7] px-3 py-2 text-xs text-stone-900 focus:border-stone-400 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="submit"
@@ -1117,6 +1263,17 @@ export function TalentPipeline({
                                 >
                                   {job.is_active ? 'Active' : 'Archived'}
                                 </span>
+                                {job.linkedin_post_url && (
+                                  <a
+                                    href={job.linkedin_post_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-[#0A66C2] ring-1 ring-sky-200 hover:bg-sky-100"
+                                  >
+                                    LinkedIn
+                                    <ExternalLink className="h-2.5 w-2.5" />
+                                  </a>
+                                )}
                               </div>
                               <div className="mt-1 font-mono text-[10px] text-stone-400">
                                 /jobs/{job.id}
@@ -1402,7 +1559,41 @@ export function TalentPipeline({
                     {uploading ? 'Extracting & Scoring...' : 'Upload Resumes'}
                   </button>
 
-                  {candidates.length > 0 && (
+                    {activeJob.linkedin_post_url ? (
+                      <a
+                        href={activeJob.linkedin_post_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-[#0A66C2] transition hover:bg-sky-100"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                        Posted on LinkedIn
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handlePublishJobLinkedIn(activeJob.id)}
+                        disabled={publishingLinkedInJobId === activeJob.id}
+                        title={
+                          linkedinStatus?.connected
+                            ? 'Publish hiring post for this job on LinkedIn'
+                            : 'Open Connected Apps to connect LinkedIn'
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A66C2] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#004182] disabled:opacity-50"
+                      >
+                        {publishingLinkedInJobId === activeJob.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Share2 className="h-3.5 w-3.5" />
+                        )}
+                        {publishingLinkedInJobId === activeJob.id
+                          ? 'Posting...'
+                          : 'Post to LinkedIn'}
+                      </button>
+                    )}
+
+                    {candidates.length > 0 && (
                     <>
                       <button
                         type="button"

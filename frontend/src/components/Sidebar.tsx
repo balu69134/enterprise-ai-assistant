@@ -1,5 +1,5 @@
-import { Briefcase, Cpu, Loader2, MessageSquare, Plus, Sparkles } from 'lucide-react'
-import type { AiProviderId, HealthStatus } from '../services/api'
+import { Briefcase, Cpu, Loader2, LogOut, MessageSquare, Plus, Shield, Sparkles } from 'lucide-react'
+import type { AiProviderId, HealthStatus, WorkspaceUser } from '../services/api'
 
 export type ActivePage = 'dashboard' | 'talent' | 'documents'
 
@@ -8,6 +8,9 @@ interface SidebarProps {
   onNavigate: (page: ActivePage) => void
   onNewChat: () => void
   health?: HealthStatus | null
+  user?: WorkspaceUser | null
+  onLogout?: () => void
+  onClaimWorkspace?: () => void
   switchingProvider?: boolean
   providerError?: string | null
   onSwitchAiProvider?: (provider: AiProviderId) => void
@@ -18,6 +21,9 @@ export function Sidebar({
   onNavigate,
   onNewChat,
   health,
+  user = null,
+  onLogout,
+  onClaimWorkspace,
   switchingProvider = false,
   providerError = null,
   onSwitchAiProvider,
@@ -128,6 +134,37 @@ export function Sidebar({
         <div className="px-2 text-[10px] text-stone-400">
           {activeProvider === 'ollama' ? 'Ollama Qwen3' : 'Google Gemini'} · pgvector Hybrid RAG
         </div>
+
+        {user && (
+          <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
+            <div className="truncate text-[11px] font-semibold text-stone-900">
+              {user.workspace_name || 'Workspace'}
+            </div>
+            <div className="truncate text-[10px] text-stone-500">
+              {user.email || user.display_name || user.id}
+            </div>
+            {user.has_password === false && onClaimWorkspace && (
+              <button
+                type="button"
+                onClick={onClaimWorkspace}
+                className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-medium text-amber-900 transition hover:bg-amber-100"
+              >
+                <Shield className="h-3 w-3" />
+                Set Email & Password
+              </button>
+            )}
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-stone-200 bg-[#FAF9F7] px-2 py-1 text-[11px] font-medium text-stone-700 transition hover:bg-stone-100"
+              >
+                <LogOut className="h-3 w-3" />
+                Sign Out
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </aside>
   )

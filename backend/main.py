@@ -20,7 +20,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.ai_provider import check_ollama_status, is_ai_configured, warmup_ollama_model
-from backend.auth import SUPPORTED_PROVIDERS, get_or_create_current_user, router as auth_router
+from backend.auth import (
+    SUPPORTED_PROVIDERS,
+    get_optional_current_user,
+    require_current_user,
+    router as auth_router,
+)
 from backend.config import set_runtime_ai_provider, settings
 from backend.connectors import get_connector, sync_provider_for_user
 from backend.database import check_infrastructure_health, init_db
@@ -47,6 +52,7 @@ from backend.talent import (
     CandidateChatPayload,
     HRApprovalPayload,
     InterviewStatusPayload,
+    LinkedInPostPayload,
     RecruitmentJobPayload,
     ScheduleInterviewPayload,
     chat_with_candidate_context,
@@ -54,12 +60,14 @@ from backend.talent import (
     create_job,
     delete_candidate,
     delete_job,
+    draft_linkedin_job_post,
     export_candidate_scorecard_pdf,
     export_job_candidates_excel,
     export_job_scorecards_pdf,
     ingest_resume_upload_for_job,
     list_candidates_for_job,
     list_jobs,
+    publish_job_to_linkedin,
     reevaluate_job_candidates,
     restore_candidate,
     run_talent_op,
@@ -105,10 +113,12 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=settings.allowed_cors_origins,
     allow_origin_regex=r"https?://(127\.0\.0\.1|localhost)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 app.include_router(auth_router)
@@ -167,8 +177,8 @@ def health_check(request: Request, response: Response) -> dict:
     if ollama_info is not None and not ollama_info.get("reachable"):
         ai_ready = False
 
-    if infra["postgres"]:
-        user, _ = get_or_create_current_user(request, response)
+    user = get_optional_current_user(request) if infra["postgres"] else None
+    if infra["postgres"] and user:
         sync_pending_local_documents(organization_id=user["organization_id"], blocking=False)
         stats = get_index_stats(
             user_id=user["id"],
@@ -227,8 +237,9 @@ def get_ai_provider_status() -> dict:
 
 
 @app.post("/ai/provider")
-def switch_ai_provider(body: AIProviderRequest) -> dict:
+def switch_ai_provider(body: AIProviderRequest, request: Request) -> dict:
     """Switch active AI chat/evaluation provider (`ollama` or `gemini`) live."""
+    require_current_user(request)
     try:
         active = set_runtime_ai_provider(body.provider)
     except ValueError as exc:
@@ -246,22 +257,23 @@ def switch_ai_provider(body: AIProviderRequest) -> dict:
 
 
 @app.get("/documents", response_model=DocumentsResponse)
-def list_documents(request: Request, response: Response) -> DocumentsResponse:
-    """List raw documents in `data/documents` and accessible chunks in pgvector."""
-    settings.ensure_directories()
+def list_documents(request: Request) -> DocumentsResponse:
+    """List raw documents in the user's organization folder and accessible chunks in pgvector."""
+    user = require_current_user(request)
+    org_id = user["organization_id"]
+    org_docs_dir = settings.org_documents_dir(org_id)
     files_on_disk = sorted(
-        str(p.relative_to(settings.DOCUMENTS_DIR))
-        for p in settings.DOCUMENTS_DIR.rglob("*")
+        str(p.relative_to(org_docs_dir))
+        for p in org_docs_dir.rglob("*")
         if p.is_file() and not p.name.startswith(".")
     )
 
     infra = check_infrastructure_health()
     if infra["postgres"]:
-        user, _ = get_or_create_current_user(request, response)
-        sync_pending_local_documents(organization_id=user["organization_id"], blocking=False)
+        sync_pending_local_documents(organization_id=org_id, blocking=False)
         stats = get_index_stats(
             user_id=user["id"],
-            organization_id=user["organization_id"],
+            organization_id=org_id,
         )
     else:
         stats = IndexStats(
@@ -272,7 +284,7 @@ def list_documents(request: Request, response: Response) -> DocumentsResponse:
         )
 
     return DocumentsResponse(
-        documents_dir=str(settings.DOCUMENTS_DIR),
+        documents_dir=str(org_docs_dir),
         files_on_disk=files_on_disk,
         index_stats=stats,
     )
@@ -280,22 +292,25 @@ def list_documents(request: Request, response: Response) -> DocumentsResponse:
 
 @app.post("/documents/upload")
 async def upload_documents(
+    request: Request,
     files: list[UploadFile] = File(...),
     auto_ingest: bool = Query(default=True),
 ) -> dict:
-    """Upload one or more documents to `data/documents` and optionally index them."""
+    """Upload one or more documents to the user's isolated folder and optionally index them."""
     if not files:
         raise HTTPException(status_code=400, detail="At least one file is required.")
 
-    settings.ensure_directories()
+    user = require_current_user(request)
+    org_id = user["organization_id"]
+    org_docs_dir = settings.org_documents_dir(org_id)
     saved_paths: list[Path] = []
 
     for upload in files:
         safe_name = Path(upload.filename or "").name
-        if not safe_name:
+        if not safe_name or safe_name in {".", ".."}:
             raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
 
-        destination = settings.DOCUMENTS_DIR / safe_name
+        destination = org_docs_dir / safe_name
         with destination.open("wb") as buffer:
             shutil.copyfileobj(upload.file, buffer)
         saved_paths.append(destination)
@@ -304,7 +319,11 @@ async def upload_documents(
         return {"status": "uploaded", "saved_files": [p.name for p in saved_paths]}
 
     try:
-        result = ingest_documents(input_files=saved_paths, reset=False)
+        result = ingest_documents(
+            input_files=saved_paths,
+            reset=False,
+            organization_id=org_id,
+        )
         return {
             "status": "uploaded_and_ingested",
             "saved_files": [p.name for p in saved_paths],
@@ -317,11 +336,15 @@ async def upload_documents(
 
 
 @app.post("/ingest", response_model=IngestionResult)
-def trigger_ingestion(payload: IngestRequest | None = None) -> IngestionResult:
-    """Ingest all supported documents from `data/documents` into PostgreSQL/pgvector."""
+def trigger_ingestion(
+    request: Request,
+    payload: IngestRequest | None = None,
+) -> IngestionResult:
+    """Ingest all supported documents from the user's organization folder into pgvector."""
+    user = require_current_user(request)
     reset = payload.reset if payload else False
     try:
-        return ingest_documents(reset=reset)
+        return ingest_documents(reset=reset, organization_id=user["organization_id"])
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -339,7 +362,7 @@ def sync_connector(
     if provider not in SUPPORTED_PROVIDERS:
         raise HTTPException(status_code=404, detail=f"Unsupported provider: {provider}")
 
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     try:
         return sync_provider_for_user(
             user_id=user["id"],
@@ -363,7 +386,7 @@ async def handle_provider_webhook(provider: str, request: Request) -> dict:
 
     payload = await request.json()
     headers = {k.lower(): v for k, v in request.headers.items()}
-    user, _ = get_or_create_current_user(request)
+    user = require_current_user(request)
     connector = get_connector(
         provider=provider,
         user_id=user["id"],
@@ -387,7 +410,7 @@ def search_mentions(
     """Search authorized platforms, documents, projects, and org users for @ mentions."""
     if not check_infrastructure_health()["postgres"]:
         return []
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return search_accessible_mentions(
         user_id=user["id"],
         organization_id=user["organization_id"],
@@ -404,7 +427,7 @@ def query_assistant(
     response: Response,
 ) -> QueryResult:
     """Query accessible pgvector knowledge and synthesize a grounded Gemini answer."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     try:
         return query_knowledge_base(
             question=payload.question,
@@ -434,7 +457,7 @@ def stream_assistant(
     response: Response,
 ):
     """Stream grounded Gemini RAG tokens and permission-aware citations over SSE."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     try:
         settings.validate_api_key()
         stats = get_index_stats(
@@ -495,7 +518,7 @@ def retrieve_chunks(
     response: Response,
 ) -> list[SourceCitation]:
     """Retrieve permission-filtered chunks from pgvector without LLM synthesis."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     try:
         return retrieve_context(
             question=payload.question,
@@ -524,7 +547,7 @@ _run_talent_op = run_talent_op
 @app.get("/talent/jobs")
 def talent_list_jobs(request: Request, response: Response) -> list[dict]:
     """List HR jobs configured in Email AI Talent."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(lambda: list_jobs(user["organization_id"]))
 
 
@@ -535,9 +558,39 @@ def talent_create_job(
     response: Response,
 ) -> dict:
     """Step 1: Create an HR job with required skills, optional skills, and rubric weights."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: create_job(user["organization_id"], user["id"], payload)
+    )
+
+
+@app.post("/talent/jobs/linkedin-draft")
+def talent_linkedin_draft(
+    payload: RecruitmentJobPayload,
+    request: Request,
+    response: Response,
+) -> dict:
+    """Draft a formatted LinkedIn hiring announcement for a job description."""
+    require_current_user(request)
+    return _run_talent_op(lambda: draft_linkedin_job_post(payload, use_ai=True))
+
+
+@app.post("/talent/jobs/{job_id}/publish-linkedin")
+def talent_publish_job_linkedin(
+    job_id: str,
+    payload: LinkedInPostPayload,
+    request: Request,
+    response: Response,
+) -> dict:
+    """Publish (or re-publish) an Email AI Talent job opening to connected LinkedIn."""
+    user = require_current_user(request)
+    return _run_talent_op(
+        lambda: publish_job_to_linkedin(
+            organization_id=user["organization_id"],
+            user_id=user["id"],
+            job_id=job_id,
+            custom_text=payload.text,
+        )
     )
 
 
@@ -549,7 +602,7 @@ def talent_update_job(
     response: Response,
 ) -> dict:
     """Update an HR job opening and its rubric weights."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: update_job(user["organization_id"], job_id, payload)
     )
@@ -563,7 +616,7 @@ def talent_archive_job(
     archived: bool = Query(default=True),
 ) -> dict:
     """Archive or unarchive a job without deleting any candidate or evaluation records."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: set_job_archive_state(user["organization_id"], job_id, archived)
     )
@@ -576,7 +629,7 @@ def talent_delete_job(
     response: Response,
 ) -> dict:
     """Permanently delete a job opening and its job-scoped candidates."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(lambda: delete_job(user["organization_id"], job_id))
 
 
@@ -587,7 +640,7 @@ def talent_job_candidates(
     response: Response,
 ) -> dict:
     """List extracted & evaluated candidates for an HR job."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: list_candidates_for_job(user["organization_id"], job_id)
     )
@@ -605,7 +658,7 @@ def talent_sync_gmail(
     tz_offset_minutes: int | None = Query(default=None),
 ) -> dict:
     """Step 2-4: Scan Gmail recruitment attachments within date window, OCR/extract, and evaluate."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: sync_resumes_from_gmail(
             organization_id=user["organization_id"],
@@ -632,7 +685,7 @@ def talent_sync_outlook(
     tz_offset_minutes: int | None = Query(default=None),
 ) -> dict:
     """Step 2b-4: Scan Outlook recruitment attachments within date window, OCR/extract, and evaluate."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: sync_resumes_from_outlook(
             organization_id=user["organization_id"],
@@ -655,7 +708,7 @@ async def talent_upload_resumes(
     files: list[UploadFile] = File(...),
 ) -> dict:
     """Step 2b-4: Upload PDF/DOCX/scanned resume files directly and auto-evaluate."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     imported: list[dict] = []
     skipped = 0
     errors: list[str] = []
@@ -698,7 +751,7 @@ def talent_reevaluate(
     response: Response,
 ) -> dict:
     """Re-run Step 4 rubric evaluation after HR updates required skills or weights."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: reevaluate_job_candidates(user["organization_id"], job_id)
     )
@@ -712,7 +765,7 @@ def talent_hr_decision(
     response: Response,
 ) -> dict:
     """Step 5: Record mandatory human HR approval decision."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: submit_hr_decision(
             organization_id=user["organization_id"],
@@ -732,7 +785,7 @@ def talent_update_call(
     response: Response,
 ) -> dict:
     """Step 5b: HR manually updates candidate calling status, timestamp, and call notes."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: update_candidate_call_status(
             organization_id=user["organization_id"],
@@ -752,7 +805,7 @@ def talent_check_availability(
     response: Response,
 ) -> dict:
     """Check interviewer free/busy availability via Google Calendar API."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: check_candidate_availability(
             organization_id=user["organization_id"],
@@ -772,7 +825,7 @@ def talent_schedule_interview(
     response: Response,
 ) -> dict:
     """Step 5c: Schedule Google Meet via Calendar API and send Gmail invite."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: schedule_candidate_interview(
             organization_id=user["organization_id"],
@@ -792,7 +845,7 @@ def talent_update_interview_status(
     response: Response,
 ) -> dict:
     """Update interview progress status separately from calling status."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: update_candidate_interview_status(
             organization_id=user["organization_id"],
@@ -812,7 +865,7 @@ def talent_delete_candidate(
     permanent: bool = Query(default=False),
 ) -> dict:
     """Soft-delete candidate to Deleted tab or permanently delete when permanent=true."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: delete_candidate(
             organization_id=user["organization_id"],
@@ -830,7 +883,7 @@ def talent_restore_candidate(
     response: Response,
 ) -> dict:
     """Restore a soft-deleted candidate back to Pending HR Approval."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: restore_candidate(
             organization_id=user["organization_id"],
@@ -847,7 +900,7 @@ def talent_candidate_chat(
     response: Response,
 ) -> dict:
     """Step 6: Grounded AI conversation over candidate resume(s), JD, and scorecard."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     return _run_talent_op(
         lambda: chat_with_candidate_context(
             organization_id=user["organization_id"],
@@ -865,7 +918,7 @@ def talent_export_job_excel(
     status_filter: str = Query(default="all"),
 ) -> Response:
     """Download job candidate profiles, rubric scores, and interview statuses as Excel (.xlsx)."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     xlsx_bytes, filename = _run_talent_op(
         lambda: export_job_candidates_excel(
             organization_id=user["organization_id"],
@@ -888,7 +941,7 @@ def talent_export_job_pdf(
     status_filter: str = Query(default="all"),
 ) -> Response:
     """Download 1-page Candidate Scorecard PDF dossiers for candidates in a job."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     pdf_bytes, filename = _run_talent_op(
         lambda: export_job_scorecards_pdf(
             organization_id=user["organization_id"],
@@ -910,7 +963,7 @@ def talent_export_candidate_pdf(
     response: Response,
 ) -> Response:
     """Download a single candidate's 1-page structured Candidate Scorecard PDF dossier."""
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     pdf_bytes, filename = _run_talent_op(
         lambda: export_candidate_scorecard_pdf(
             organization_id=user["organization_id"],

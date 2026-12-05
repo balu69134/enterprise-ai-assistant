@@ -11,6 +11,7 @@ import {
   Loader2,
   Mail,
   RefreshCw,
+  Share2,
   Unplug,
   X,
 } from 'lucide-react'
@@ -95,6 +96,14 @@ const PROVIDER_META: {
     envHint: 'GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET',
     icon: HardDrive,
     accent: 'bg-sky-50 text-sky-700 ring-sky-200',
+  },
+  {
+    id: 'linkedin',
+    title: 'LinkedIn',
+    description: 'Publish job openings & track shared posts',
+    envHint: 'LINKEDIN_CLIENT_ID & LINKEDIN_CLIENT_SECRET',
+    icon: Share2,
+    accent: 'bg-sky-50 text-[#0A66C2] ring-sky-200',
   },
 ]
 

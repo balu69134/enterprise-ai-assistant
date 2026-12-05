@@ -17,6 +17,7 @@ export type OAuthProviderId =
   | 'github'
   | 'notion'
   | 'google_drive'
+  | 'linkedin'
 
 
 export interface OAuthProviderStatus {
@@ -29,12 +30,19 @@ export interface OAuthProviderStatus {
   last_error?: string | null
 }
 
+export interface WorkspaceUser {
+  id: string
+  organization_id: string
+  workspace_name?: string | null
+  email: string | null
+  display_name: string | null
+  role?: string
+  has_password?: boolean
+}
+
 export interface AuthStatusResponse {
-  user: {
-    id: string
-    email: string | null
-    display_name: string | null
-  }
+  authenticated?: boolean
+  user: WorkspaceUser | null
   providers: Record<OAuthProviderId, OAuthProviderStatus>
 }
 
@@ -149,12 +157,46 @@ export function extractStatusCode(error: unknown): number {
 
 export function extractApiError(error: unknown): string {
   if (axios.isAxiosError(error)) {
+    const detail = (error.response?.data as { detail?: unknown } | undefined)?.detail
+    if (typeof detail === 'string' && detail.trim()) return detail
     if (error.response?.status) return String(error.response.status)
     if (error.code === 'ERR_NETWORK') return '503'
     return '500'
   }
   if (error instanceof Error) return error.message
   return '500'
+}
+
+export async function registerWorkspace(payload: {
+  email: string
+  password: string
+  display_name?: string
+  workspace_name?: string
+}): Promise<AuthStatusResponse> {
+  const { data } = await apiClient.post<AuthStatusResponse>('/auth/register', payload)
+  return data
+}
+
+export async function loginWorkspace(payload: {
+  email: string
+  password: string
+}): Promise<AuthStatusResponse> {
+  const { data } = await apiClient.post<AuthStatusResponse>('/auth/login', payload)
+  return data
+}
+
+export async function claimWorkspace(payload: {
+  email: string
+  password: string
+  display_name?: string
+  workspace_name?: string
+}): Promise<AuthStatusResponse> {
+  const { data } = await apiClient.post<AuthStatusResponse>('/auth/claim', payload)
+  return data
+}
+
+export async function logoutWorkspace(): Promise<void> {
+  await apiClient.post('/auth/logout')
 }
 
 export async function getHealth(): Promise<HealthStatus> {
@@ -418,6 +460,12 @@ export interface RecruitmentJob {
   weights: RubricWeights
   shortlist_threshold: number
   review_threshold: number
+  linkedin_post_urn?: string | null
+  linkedin_post_url?: string | null
+  linkedin_post_text?: string | null
+  linkedin_posted_at?: string | null
+  linkedin_posted?: boolean
+  linkedin_error?: string | null
   is_active: boolean
   created_at: string | null
   updated_at: string | null
@@ -436,6 +484,8 @@ export interface RecruitmentJobPayload {
   weights: RubricWeights
   shortlist_threshold: number
   review_threshold: number
+  post_to_linkedin?: boolean
+  linkedin_post_text?: string
 }
 
 export interface CriteriaBreakdownRow {
@@ -622,6 +672,27 @@ export async function updateTalentJob(
   const { data } = await apiClient.put<RecruitmentJob>(
     `/talent/jobs/${jobId}`,
     payload,
+  )
+  return data
+}
+
+export async function draftJobLinkedInPost(
+  payload: RecruitmentJobPayload,
+): Promise<{ text: string; source: string }> {
+  const { data } = await apiClient.post<{ text: string; source: string }>(
+    '/talent/jobs/linkedin-draft',
+    payload,
+  )
+  return data
+}
+
+export async function publishJobToLinkedIn(
+  jobId: string,
+  text?: string,
+): Promise<RecruitmentJob> {
+  const { data } = await apiClient.post<RecruitmentJob>(
+    `/talent/jobs/${jobId}/publish-linkedin`,
+    { text: text ?? null },
   )
   return data
 }

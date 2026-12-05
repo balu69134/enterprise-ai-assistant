@@ -235,13 +235,14 @@ def ingest_documents(
     reset: bool = False,
     organization_id: str | None = None,
 ) -> IngestionResult:
-    """Ingest supported local files from `DOCUMENTS_DIR` into PostgreSQL + pgvector."""
+    """Ingest supported local files from the organization's documents folder into PostgreSQL + pgvector."""
     settings.ensure_directories()
     init_db()
     org_id = organization_id or settings.DEFAULT_ORG_ID
+    docs_dir = settings.org_documents_dir(org_id)
 
     supported_paths, unsupported_names = _discover_files(
-        settings.DOCUMENTS_DIR,
+        docs_dir,
         input_files=input_files,
     )
 
@@ -254,7 +255,7 @@ def ingest_documents(
             total_chunks_in_store=total_chunks,
             files=[],
             skipped_files=unsupported_names,
-            message=f"No supported documents found in {settings.DOCUMENTS_DIR}.",
+            message=f"No supported documents found in {docs_dir}.",
         )
 
     normalized_docs: list[NormalizedDocument] = []
@@ -263,7 +264,7 @@ def ingest_documents(
 
     for path in supported_paths:
         try:
-            rel_id = str(path.relative_to(settings.DOCUMENTS_DIR))
+            rel_id = str(path.relative_to(docs_dir))
         except ValueError:
             rel_id = path.name
         active_rel_ids.add(rel_id)
@@ -323,15 +324,17 @@ def ingest_documents(
 
 
 _auto_sync_lock = threading.Lock()
-_auto_sync_in_flight = False
+_auto_sync_state_lock = threading.Lock()
+_auto_sync_orgs_in_flight: set[str] = set()
 
 
 def has_pending_local_documents(organization_id: str | None = None) -> bool:
-    """Return True when `DOCUMENTS_DIR` has added/removed supported files vs pgvector index."""
+    """Return True when the organization's docs folder has added/removed files vs pgvector index."""
     settings.ensure_directories()
     init_db()
     org_id = organization_id or settings.DEFAULT_ORG_ID
-    supported_paths, _ = _discover_files(settings.DOCUMENTS_DIR)
+    docs_dir = settings.org_documents_dir(org_id)
+    supported_paths, _ = _discover_files(docs_dir)
     disk_titles = {p.name for p in supported_paths}
 
     with get_db() as db:
@@ -350,21 +353,21 @@ def sync_pending_local_documents(
     organization_id: str | None = None,
     blocking: bool = False,
 ) -> bool:
-    """Automatically index any added/removed files in `DOCUMENTS_DIR` without manual user action."""
-    global _auto_sync_in_flight
+    """Automatically index any added/removed files in the organization's documents folder."""
     org_id = organization_id or settings.DEFAULT_ORG_ID
+    docs_dir = settings.org_documents_dir(org_id)
 
     def _run() -> None:
-        global _auto_sync_in_flight
         try:
             with _auto_sync_lock:
                 if has_pending_local_documents(org_id):
-                    logger.info("Auto-syncing pending documents in %s ...", settings.DOCUMENTS_DIR)
+                    logger.info("Auto-syncing pending documents in %s ...", docs_dir)
                     ingest_documents(reset=False, organization_id=org_id)
         except Exception as exc:
             logger.warning("Background document auto-sync skipped: %s", exc)
         finally:
-            _auto_sync_in_flight = False
+            with _auto_sync_state_lock:
+                _auto_sync_orgs_in_flight.discard(org_id)
 
     try:
         if not has_pending_local_documents(org_id):
@@ -376,9 +379,10 @@ def sync_pending_local_documents(
         _run()
         return True
 
-    if _auto_sync_in_flight:
-        return False
-    _auto_sync_in_flight = True
+    with _auto_sync_state_lock:
+        if org_id in _auto_sync_orgs_in_flight:
+            return False
+        _auto_sync_orgs_in_flight.add(org_id)
     threading.Thread(target=_run, daemon=True).start()
     return True
 

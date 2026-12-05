@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Menu, X } from 'lucide-react'
+import type { FormEvent } from 'react'
+import { Loader2, Menu, X } from 'lucide-react'
+import { AuthGate } from './components/AuthGate'
 import { IntegrationsModal } from './components/IntegrationsModal'
 import { Sidebar } from './components/Sidebar'
 import type { ActivePage } from './components/Sidebar'
@@ -7,11 +9,13 @@ import { Dashboard } from './pages/Dashboard'
 import { Documents } from './pages/Documents'
 import { TalentPipeline } from './pages/TalentPipeline'
 import {
+  claimWorkspace,
   extractApiError,
   extractStatusCode,
   getAuthStatus,
   getDocuments,
   getHealth,
+  logoutWorkspace,
   setAiProvider,
 } from './services/api'
 import type {
@@ -109,47 +113,66 @@ export function App() {
     null,
   )
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
+  const [authLoaded, setAuthLoaded] = useState(false)
   const [backendOnline, setBackendOnline] = useState(false)
   const [backendErrorCode, setBackendErrorCode] = useState<number | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [selectedFile, setSelectedFile] = useState('')
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [providerError, setProviderError] = useState<string | null>(null)
+  const [claimOpen, setClaimOpen] = useState(false)
+  const [claimEmail, setClaimEmail] = useState('')
+  const [claimPassword, setClaimPassword] = useState('')
+  const [claimWsName, setClaimWsName] = useState('')
+  const [claimBusy, setClaimBusy] = useState(false)
+  const [claimError, setClaimError] = useState<string | null>(null)
 
   const refreshData = useCallback(async () => {
     try {
-      const [healthRes, docsRes, authRes] = await Promise.all([
+      const [healthRes, authRes] = await Promise.all([
         getHealth(),
-        getDocuments(),
         getAuthStatus(),
       ])
       setHealth(healthRes)
-      setDocumentsData(docsRes)
       setAuthStatus(authRes)
       setBackendOnline(true)
       setBackendErrorCode(null)
+      if (authRes.authenticated) {
+        const docsRes = await getDocuments()
+        setDocumentsData(docsRes)
+      } else {
+        setDocumentsData(null)
+      }
     } catch (err) {
       setBackendOnline(false)
       setBackendErrorCode(extractStatusCode(err))
+    } finally {
+      setAuthLoaded(true)
     }
   }, [])
 
   useEffect(() => {
     let active = true
-    Promise.all([getHealth(), getDocuments(), getAuthStatus()])
-      .then(([healthRes, docsRes, authRes]) => {
+    Promise.all([getHealth(), getAuthStatus()])
+      .then(async ([healthRes, authRes]) => {
         if (!active) return
         setHealth(healthRes)
-        setDocumentsData(docsRes)
         setAuthStatus(authRes)
         setBackendOnline(true)
         setBackendErrorCode(null)
+        if (authRes.authenticated) {
+          const docsRes = await getDocuments()
+          if (active) setDocumentsData(docsRes)
+        }
       })
       .catch((err) => {
         if (active) {
           setBackendOnline(false)
           setBackendErrorCode(extractStatusCode(err))
         }
+      })
+      .finally(() => {
+        if (active) setAuthLoaded(true)
       })
     return () => {
       active = false
@@ -217,6 +240,67 @@ export function App() {
     }
   }
 
+  const handleLogout = async () => {
+    try {
+      await logoutWorkspace()
+    } catch {
+      // Ignore logout transport errors and clear local UI session state cleanly.
+    }
+    setMessages([])
+    setSelectedFile('')
+    setDocumentsData(null)
+    setAuthStatus((prev) =>
+      prev ? { ...prev, authenticated: false, user: null } : null,
+    )
+    navigatePath('/')
+  }
+
+  const handleClaimSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (claimBusy) return
+    setClaimBusy(true)
+    setClaimError(null)
+    try {
+      const updated = await claimWorkspace({
+        email: claimEmail.trim(),
+        password: claimPassword,
+        workspace_name: claimWsName.trim() || undefined,
+      })
+      setAuthStatus(updated)
+      setClaimOpen(false)
+      setClaimEmail('')
+      setClaimPassword('')
+      setClaimWsName('')
+    } catch (err) {
+      setClaimError(extractApiError(err))
+    } finally {
+      setClaimBusy(false)
+    }
+  }
+
+  if (!authLoaded) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-[#FAF9F7] text-xs text-stone-500">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        Loading workspace...
+      </div>
+    )
+  }
+
+  if (!authStatus?.authenticated || !authStatus.user) {
+    return (
+      <AuthGate
+        backendOnline={backendOnline}
+        onAuthenticated={async (auth) => {
+          setAuthStatus(auth)
+          setMessages([])
+          setSelectedFile('')
+          await refreshData()
+        }}
+      />
+    )
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-stone-900">
       {/* Desktop Sidebar */}
@@ -226,6 +310,9 @@ export function App() {
           onNavigate={handleNavigate}
           onNewChat={handleNewChat}
           health={health}
+          user={authStatus.user}
+          onLogout={() => void handleLogout()}
+          onClaimWorkspace={() => setClaimOpen(true)}
           switchingProvider={switchingProvider}
           providerError={providerError}
           onSwitchAiProvider={(p) => void handleSwitchAiProvider(p)}
@@ -245,6 +332,9 @@ export function App() {
               onNavigate={handleNavigate}
               onNewChat={handleNewChat}
               health={health}
+              user={authStatus.user}
+              onLogout={() => void handleLogout()}
+              onClaimWorkspace={() => setClaimOpen(true)}
               switchingProvider={switchingProvider}
               providerError={providerError}
               onSwitchAiProvider={(p) => void handleSwitchAiProvider(p)}
@@ -330,6 +420,65 @@ export function App() {
         authStatus={authStatus}
         onRefreshAll={refreshData}
       />
+
+      {claimOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/40 p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-stone-200 bg-white p-5 shadow-lg">
+            <h2 className="text-sm font-semibold text-stone-900">
+              Secure Current Workspace
+            </h2>
+            <p className="mt-1 text-xs text-stone-500">
+              Attach an email & password so you can sign back into this workspace anytime and keep other users out.
+            </p>
+            {claimError && (
+              <div className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {claimError}
+              </div>
+            )}
+            <form onSubmit={(e) => void handleClaimSubmit(e)} className="mt-3 space-y-3">
+              <input
+                value={claimWsName}
+                onChange={(e) => setClaimWsName(e.target.value)}
+                placeholder="Workspace name (optional)"
+                className="w-full rounded-lg border border-stone-200 px-3 py-2 text-xs focus:outline-none"
+              />
+              <input
+                type="email"
+                required
+                value={claimEmail}
+                onChange={(e) => setClaimEmail(e.target.value)}
+                placeholder="Email address"
+                className="w-full rounded-lg border border-stone-200 px-3 py-2 text-xs focus:outline-none"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={claimPassword}
+                onChange={(e) => setClaimPassword(e.target.value)}
+                placeholder="Password (min 6 chars)"
+                className="w-full rounded-lg border border-stone-200 px-3 py-2 text-xs focus:outline-none"
+              />
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setClaimOpen(false)}
+                  className="rounded-lg border border-stone-200 px-3 py-1.5 text-xs text-stone-600 hover:bg-stone-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={claimBusy}
+                  className="rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {claimBusy ? 'Saving...' : 'Save Credentials'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

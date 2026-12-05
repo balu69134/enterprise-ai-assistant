@@ -36,6 +36,7 @@ PLATFORM_LABELS = {
     "github": "GitHub",
     "notion": "Notion",
     "google_drive": "Google Drive",
+    "linkedin": "LinkedIn",
 }
 
 APP_PLATFORM_ORDER = (
@@ -46,6 +47,7 @@ APP_PLATFORM_ORDER = (
     "github",
     "notion",
     "google_drive",
+    "linkedin",
 )
 
 ROLE_ALLOWED_MENTION_TYPES: dict[str, set[str]] = {

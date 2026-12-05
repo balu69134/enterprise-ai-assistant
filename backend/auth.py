@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Cookie, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -20,12 +21,16 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.config import settings
 from backend.database import (
+    authenticate_user_by_password,
     check_infrastructure_health,
+    claim_workspace_credentials,
     consume_oauth_state,
+    create_isolated_workspace_user,
     create_oauth_state,
     create_session,
     create_user,
     delete_oauth_connection,
+    delete_session,
     get_user_by_session,
     list_oauth_connections,
     update_user_profile,
@@ -41,6 +46,7 @@ SUPPORTED_PROVIDERS = (
     "github",
     "notion",
     "google_drive",
+    "linkedin",
 )
 
 _MS_TENANT = settings.MICROSOFT_TENANT_ID.strip() or "common"
@@ -103,6 +109,13 @@ OAUTH_SPECS = {
         "scopes": "",
         "pkce": False,
     },
+    "linkedin": {
+        "label": "LinkedIn",
+        "auth_url": "https://www.linkedin.com/oauth/v2/authorization",
+        "token_url": "https://www.linkedin.com/oauth/v2/accessToken",
+        "scopes": "openid profile email w_member_social",
+        "pkce": False,
+    },
 }
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -129,9 +142,27 @@ def _set_session_cookie(response: Response, token: str) -> None:
         value=token,
         httponly=True,
         samesite="lax",
+        secure=settings.BACKEND_URL.lower().startswith("https://"),
         max_age=30 * 24 * 3600,
         path="/",
     )
+
+
+def get_optional_current_user(request: Request) -> dict | None:
+    """Resolve authenticated user from session cookie without auto-provisioning."""
+    cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+    return get_user_by_session(cookie_token)
+
+
+def require_current_user(request: Request) -> dict:
+    """Require an authenticated user session for protected endpoints."""
+    user = get_optional_current_user(request)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Please sign in to your workspace.",
+        )
+    return user
 
 
 def get_or_create_current_user(
@@ -151,9 +182,9 @@ def get_or_create_current_user(
     return user, new_token
 
 
-def build_auth_payload(user: dict) -> dict:
+def build_auth_payload(user: dict | None) -> dict:
     """Build sanitized user + provider connection status payload."""
-    saved = list_oauth_connections(user["id"])
+    saved = list_oauth_connections(user["id"]) if user else {}
     providers: dict[str, dict] = {}
     for provider in SUPPORTED_PROVIDERS:
         info = saved.get(provider, {})
@@ -167,30 +198,86 @@ def build_auth_payload(user: dict) -> dict:
             "last_error": info.get("last_error"),
         }
 
-    return {"user": user, "providers": providers}
+    return {"authenticated": bool(user), "user": user, "providers": providers}
+
+
+class RegisterWorkspacePayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=6, max_length=128)
+    display_name: str | None = Field(default=None, max_length=255)
+    workspace_name: str | None = Field(default=None, max_length=255)
+
+
+class LoginWorkspacePayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
 
 
 @router.get("/me")
-def auth_me(request: Request, response: Response) -> dict:
+def auth_me(request: Request) -> dict:
     """Return current user session and connected OAuth providers."""
     if not check_infrastructure_health()["postgres"]:
-        return {
-            "user": {"id": "pending_db", "organization_id": settings.DEFAULT_ORG_ID, "email": None, "display_name": None, "role": "admin"},
-            "providers": {
-                p: {
-                    "label": OAUTH_SPECS[p]["label"],
-                    "configured": settings.provider_configured(p),
-                    "connected": False,
-                    "account_label": None,
-                    "last_synced_at": None,
-                    "synced_items_count": 0,
-                    "last_error": None,
-                }
-                for p in SUPPORTED_PROVIDERS
-            },
-        }
-    user, _ = get_or_create_current_user(request, response)
+        return build_auth_payload(None)
+    user = get_optional_current_user(request)
     return build_auth_payload(user)
+
+
+@router.post("/register")
+def auth_register(payload: RegisterWorkspacePayload, response: Response) -> dict:
+    """Create a new user with an isolated Organization workspace and start session."""
+    try:
+        user = create_isolated_workspace_user(
+            email=payload.email,
+            password=payload.password,
+            display_name=payload.display_name,
+            workspace_name=payload.workspace_name,
+        )
+    except ValueError as exc:
+        status = 409 if "already exists" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    token = create_session(user["id"], user["organization_id"])
+    _set_session_cookie(response, token)
+    return build_auth_payload(user)
+
+
+@router.post("/login")
+def auth_login(payload: LoginWorkspacePayload, response: Response) -> dict:
+    """Sign in with email & password and bind session cookie to user's workspace."""
+    user = authenticate_user_by_password(payload.email, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_session(user["id"], user["organization_id"])
+    _set_session_cookie(response, token)
+    return build_auth_payload(user)
+
+
+@router.post("/claim")
+def auth_claim_workspace(
+    payload: RegisterWorkspacePayload,
+    request: Request,
+) -> dict:
+    """Attach email & password to an active passwordless legacy session workspace."""
+    user = require_current_user(request)
+    try:
+        updated = claim_workspace_credentials(
+            user_id=user["id"],
+            email=payload.email,
+            password=payload.password,
+            display_name=payload.display_name,
+            workspace_name=payload.workspace_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return build_auth_payload(updated)
+
+
+@router.post("/logout")
+def auth_logout(request: Request, response: Response) -> dict:
+    """Revoke current session cookie and sign out."""
+    delete_session(request.cookies.get(SESSION_COOKIE_NAME))
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "signed_out"}
 
 
 @router.get("/oauth/{provider}/start")
@@ -206,7 +293,8 @@ def oauth_start(provider: str, request: Request) -> RedirectResponse:
             detail=f"{OAUTH_SPECS[provider]['label']} OAuth credentials are not configured in .env.",
         )
 
-    user, new_token = get_or_create_current_user(request)
+    user = require_current_user(request)
+    new_token = None
     spec = OAUTH_SPECS[provider]
     verifier: str | None = None
     challenge: str | None = None
@@ -257,6 +345,14 @@ def oauth_start(provider: str, request: Request) -> RedirectResponse:
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "owner": "user",
+            "state": state,
+        }
+    elif provider == "linkedin":
+        params = {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "scope": spec["scopes"],
             "state": state,
         }
     else:  # github
@@ -323,7 +419,7 @@ async def _exchange_code(
             "code": code,
             "redirect_uri": redirect_uri,
         }
-        if provider in {"gmail", "google_drive", "google_calendar", "outlook"}:
+        if provider in {"gmail", "google_drive", "google_calendar", "outlook", "linkedin"}:
             form_data["grant_type"] = "authorization_code"
         if provider == "outlook":
             form_data["scope"] = OAUTH_SPECS["outlook"]["scopes"]
@@ -421,6 +517,33 @@ async def _exchange_code(
                 "display_name": None,
             }
 
+        if provider == "linkedin":
+            access_token = data.get("access_token")
+            if not access_token:
+                raise RuntimeError(
+                    data.get("error_description") or data.get("error") or "Missing LinkedIn access token."
+                )
+            expires_in = data.get("expires_in")
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
+                if expires_in
+                else None
+            )
+            profile_resp = await client.get(
+                "https://api.linkedin.com/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            profile = profile_resp.json() if profile_resp.is_success else {}
+            return {
+                "access_token": access_token,
+                "refresh_token": data.get("refresh_token"),
+                "expires_at": expires_at,
+                "scopes": data.get("scope"),
+                "account_label": profile.get("name") or profile.get("email") or "LinkedIn Account",
+                "email": profile.get("email"),
+                "display_name": profile.get("name"),
+            }
+
         access_token = data.get("access_token")
         if not access_token:
             raise RuntimeError(data.get("error_description") or data.get("error") or "GitHub OAuth failed.")
@@ -508,11 +631,11 @@ async def oauth_callback(
 
 
 @router.delete("/oauth/{provider}")
-def disconnect_provider(provider: str, request: Request, response: Response) -> dict:
+def disconnect_provider(provider: str, request: Request) -> dict:
     """Disconnect an OAuth provider and purge its indexed data for this user."""
     if provider not in SUPPORTED_PROVIDERS:
         raise HTTPException(status_code=404, detail=f"Unsupported provider: {provider}")
 
-    user, _ = get_or_create_current_user(request, response)
+    user = require_current_user(request)
     delete_oauth_connection(user["id"], provider)
     return build_auth_payload(user)
