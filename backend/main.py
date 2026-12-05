@@ -54,6 +54,9 @@ from backend.talent import (
     create_job,
     delete_candidate,
     delete_job,
+    export_candidate_scorecard_pdf,
+    export_job_candidates_excel,
+    export_job_scorecards_pdf,
     ingest_resume_upload_for_job,
     list_candidates_for_job,
     list_jobs,
@@ -851,6 +854,73 @@ def talent_candidate_chat(
             job_id=job_id,
             payload=payload,
         )
+    )
+
+
+@app.get("/talent/jobs/{job_id}/export/excel")
+def talent_export_job_excel(
+    job_id: str,
+    request: Request,
+    response: Response,
+    status_filter: str = Query(default="all"),
+) -> Response:
+    """Download job candidate profiles, rubric scores, and interview statuses as Excel (.xlsx)."""
+    user, _ = get_or_create_current_user(request, response)
+    xlsx_bytes, filename = _run_talent_op(
+        lambda: export_job_candidates_excel(
+            organization_id=user["organization_id"],
+            job_id=job_id,
+            status_filter=status_filter,
+        )
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/talent/jobs/{job_id}/export/pdf")
+def talent_export_job_pdf(
+    job_id: str,
+    request: Request,
+    response: Response,
+    status_filter: str = Query(default="all"),
+) -> Response:
+    """Download 1-page Candidate Scorecard PDF dossiers for candidates in a job."""
+    user, _ = get_or_create_current_user(request, response)
+    pdf_bytes, filename = _run_talent_op(
+        lambda: export_job_scorecards_pdf(
+            organization_id=user["organization_id"],
+            job_id=job_id,
+            status_filter=status_filter,
+        )
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/talent/candidates/{candidate_id}/export/pdf")
+def talent_export_candidate_pdf(
+    candidate_id: str,
+    request: Request,
+    response: Response,
+) -> Response:
+    """Download a single candidate's 1-page structured Candidate Scorecard PDF dossier."""
+    user, _ = get_or_create_current_user(request, response)
+    pdf_bytes, filename = _run_talent_op(
+        lambda: export_candidate_scorecard_pdf(
+            organization_id=user["organization_id"],
+            candidate_id=candidate_id,
+        )
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

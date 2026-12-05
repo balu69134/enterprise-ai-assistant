@@ -2649,3 +2649,72 @@ def get_talent_assistant_context(
             )
 
         return "\n\n---\n\n".join(blocks), citations
+
+
+def export_job_candidates_excel(
+    organization_id: str,
+    job_id: str,
+    status_filter: str = "all",
+) -> tuple[bytes, str]:
+    """Export filtered job candidates, scores, and lifecycle notes as an Excel workbook."""
+    from backend.talent_export import (
+        build_job_candidates_excel,
+        filter_candidates_for_export,
+        sanitize_filename_part,
+    )
+
+    data = list_candidates_for_job(organization_id, job_id)
+    filtered = filter_candidates_for_export(data["candidates"], status_filter)
+    xlsx_bytes = build_job_candidates_excel(data["job"], filtered)
+    slug = sanitize_filename_part(data["job"].get("title") or job_id, "candidates")
+    return xlsx_bytes, f"{slug}_candidates.xlsx"
+
+
+def export_job_scorecards_pdf(
+    organization_id: str,
+    job_id: str,
+    status_filter: str = "all",
+) -> tuple[bytes, str]:
+    """Export 1-page structured Candidate Scorecard PDF dossiers for a job."""
+    from backend.talent_export import (
+        build_candidate_scorecards_pdf,
+        filter_candidates_for_export,
+        sanitize_filename_part,
+    )
+
+    data = list_candidates_for_job(organization_id, job_id)
+    filtered = filter_candidates_for_export(data["candidates"], status_filter)
+    pdf_bytes = build_candidate_scorecards_pdf(data["job"], filtered)
+    slug = sanitize_filename_part(data["job"].get("title") or job_id, "scorecards")
+    return pdf_bytes, f"{slug}_scorecards.pdf"
+
+
+def export_candidate_scorecard_pdf(
+    organization_id: str,
+    candidate_id: str,
+) -> tuple[bytes, str]:
+    """Export a single candidate's 1-page structured Candidate Scorecard PDF dossier."""
+    from backend.talent_export import (
+        build_candidate_scorecards_pdf,
+        sanitize_filename_part,
+    )
+
+    init_db()
+    with get_db() as db:
+        cand, ev, stage = _get_candidate_bundle(db, organization_id, candidate_id)
+        job = (
+            db.query(RecruitmentJob)
+            .filter(
+                RecruitmentJob.id == cand.job_id,
+                RecruitmentJob.organization_id == organization_id,
+            )
+            .one_or_none()
+        )
+        if not job:
+            raise LookupError("Job not found.")
+        job_dict = _serialize_job(job)
+        cand_dict = _serialize_candidate(cand, ev, stage, [])
+
+    pdf_bytes = build_candidate_scorecards_pdf(job_dict, [cand_dict])
+    slug = sanitize_filename_part(cand_dict.get("name") or candidate_id, "candidate")
+    return pdf_bytes, f"{slug}_scorecard.pdf"

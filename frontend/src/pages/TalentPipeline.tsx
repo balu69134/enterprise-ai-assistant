@@ -9,7 +9,10 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Download,
   Edit3,
+  FileSpreadsheet,
+  FileText,
   Loader2,
   Mail,
   MessageSquare,
@@ -41,6 +44,9 @@ import {
   createTalentJob,
   deleteTalentCandidate,
   deleteTalentJob,
+  downloadCandidateScorecardPdf,
+  downloadTalentJobExcel,
+  downloadTalentJobPdf,
   extractApiError,
   getJobCandidates,
   listTalentJobs,
@@ -212,6 +218,9 @@ export function TalentPipeline({
   const [customEndDate, setCustomEndDate] = useState('')
   const [uploading, setUploading] = useState(false)
   const [reevaluating, setReevaluating] = useState(false)
+  const [exportingType, setExportingType] = useState<
+    'excel' | 'pdf' | 'candidate_pdf' | null
+  >(null)
   const [deciding, setDeciding] = useState(false)
   const [hrNotes, setHrNotes] = useState('')
   const [banner, setBanner] = useState<{
@@ -545,6 +554,26 @@ export function TalentPipeline({
       setBanner({ type: 'error', text: extractApiError(err) })
     } finally {
       setReevaluating(false)
+    }
+  }
+
+  const handleExport = async (kind: 'excel' | 'pdf' | 'candidate_pdf') => {
+    if (!activeJobId || exportingType) return
+    if (kind === 'candidate_pdf' && !selectedCandidate) return
+    setExportingType(kind)
+    setBanner(null)
+    try {
+      if (kind === 'excel') {
+        await downloadTalentJobExcel(activeJobId, statusFilter)
+      } else if (kind === 'pdf') {
+        await downloadTalentJobPdf(activeJobId, statusFilter)
+      } else if (selectedCandidate) {
+        await downloadCandidateScorecardPdf(selectedCandidate.id)
+      }
+    } catch (err) {
+      setBanner({ type: 'error', text: extractApiError(err) })
+    } finally {
+      setExportingType(null)
     }
   }
 
@@ -1374,17 +1403,49 @@ export function TalentPipeline({
                   </button>
 
                   {candidates.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => void handleReevaluate()}
-                      disabled={reevaluating}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${reevaluating ? 'animate-spin' : ''}`}
-                      />
-                      Re-evaluate
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleReevaluate()}
+                        disabled={reevaluating}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${reevaluating ? 'animate-spin' : ''}`}
+                        />
+                        Re-evaluate
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleExport('excel')}
+                        disabled={Boolean(exportingType) || filteredCandidates.length === 0}
+                        title="Download filtered candidates, scores, and interview notes as Excel (.xlsx)"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition hover:bg-emerald-50 disabled:opacity-50"
+                      >
+                        {exportingType === 'excel' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FileSpreadsheet className="h-3.5 w-3.5" />
+                        )}
+                        Export Excel
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleExport('pdf')}
+                        disabled={Boolean(exportingType) || filteredCandidates.length === 0}
+                        title="Download 1-page Candidate Scorecard PDF dossiers for current filter"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-800 transition hover:bg-stone-100 disabled:opacity-50"
+                      >
+                        {exportingType === 'pdf' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FileText className="h-3.5 w-3.5" />
+                        )}
+                        Scorecards PDF
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1684,6 +1745,21 @@ export function TalentPipeline({
                               ).replace('_', ' ')}
                             </div>
                           </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleExport('candidate_pdf')}
+                            disabled={Boolean(exportingType)}
+                            title="Download 1-page Candidate Scorecard PDF"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-2 text-xs font-medium text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
+                          >
+                            {exportingType === 'candidate_pdf' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            Scorecard PDF
+                          </button>
 
                           <button
                             type="button"

@@ -891,3 +891,56 @@ export async function chatWithCandidates(
   })
   return data
 }
+
+async function triggerBlobDownload(
+  url: string,
+  fallbackFilename: string,
+  params?: Record<string, string>,
+): Promise<void> {
+  const response = await apiClient.get<Blob>(url, {
+    params,
+    responseType: 'blob',
+  })
+  const disposition = String(response.headers?.['content-disposition'] ?? '')
+  const match = /filename="?([^";\n]+)"?/i.exec(disposition)
+  const filename = match?.[1]?.trim() || fallbackFilename
+
+  const blobUrl = window.URL.createObjectURL(response.data)
+  try {
+    const link = document.createElement('a')
+    link.href = blobUrl
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  } finally {
+    window.URL.revokeObjectURL(blobUrl)
+  }
+}
+
+export async function downloadTalentJobExcel(
+  jobId: string,
+  statusFilter = 'all',
+): Promise<void> {
+  await triggerBlobDownload(`/talent/jobs/${jobId}/export/excel`, 'candidates.xlsx', {
+    status_filter: statusFilter,
+  })
+}
+
+export async function downloadTalentJobPdf(
+  jobId: string,
+  statusFilter = 'all',
+): Promise<void> {
+  await triggerBlobDownload(`/talent/jobs/${jobId}/export/pdf`, 'scorecards.pdf', {
+    status_filter: statusFilter,
+  })
+}
+
+export async function downloadCandidateScorecardPdf(
+  candidateId: string,
+): Promise<void> {
+  await triggerBlobDownload(
+    `/talent/candidates/${candidateId}/export/pdf`,
+    'candidate_scorecard.pdf',
+  )
+}
